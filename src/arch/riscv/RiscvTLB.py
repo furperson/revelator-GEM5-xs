@@ -60,6 +60,28 @@ class RiscvPagetableWalker(ClockedObject):
     ptw_level3_limit = Param.Unsigned(1, "PTW level-3 parallelism limit")
     ptw_miss_queue_size = Param.Unsigned(40,
             "Number of pending one-stage direct PTW misses")
+    enable_revelator = Param.Bool(False,
+            "Enable Revelator speculative page-table/data-line requests")
+    revelator_predict_pt = Param.Bool(True,
+            "Predict the final-level PTE line alongside data lines")
+    revelator_tiers = Param.Unsigned(3,
+            "Number of Revelator data placement tiers")
+    revelator_ram_base = Param.Addr(0x80000000,
+            "First physical address eligible for Revelator")
+    revelator_ram_end = Param.Addr(0x100000000,
+            "Exclusive end of physical RAM eligible for Revelator")
+    revelator_page_shift = Param.Unsigned(12,
+            "Revelator page shift")
+    revelator_line_size = Param.Unsigned(64,
+            "Revelator cache-line size in bytes")
+    revelator_bandwidth_budget = Param.Unsigned(3,
+            "Maximum speculative data requests per eligible miss")
+    revelator_placement_threshold = Param.Unsigned(0,
+            "Minimum placement rate (percent) for a Revelator tier")
+    revelator_window_size = Param.Unsigned(64,
+            "Minimum allocation samples for tier filtering")
+    revelator_journal_size = Param.Unsigned(64,
+            "Maximum outstanding Revelator speculation journal entries")
 
 class RiscvTLB(BaseTLB):
     type = 'RiscvTLB'

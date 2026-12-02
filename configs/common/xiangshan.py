@@ -151,7 +151,8 @@ def resolve_linux_cmdline(args: argparse.Namespace, default_cmdline: str) -> str
     return default_cmdline
 
 
-def generate_xiangshan_dtb(system, *, cmdline: str, outdir: str = None) -> str:
+def generate_xiangshan_dtb(system, *, cmdline: str, outdir: str = None,
+                           revelator: bool = False) -> str:
     if outdir is None:
         outdir = m5.options.outdir
     dtb_path = os.path.join(outdir, "device.dtb")
@@ -162,6 +163,8 @@ def generate_xiangshan_dtb(system, *, cmdline: str, outdir: str = None) -> str:
     root.append(state.sizeCellsProperty())
     root.appendCompatible(["freechips,rocketchip-unknown-soc"])
     root.append(FdtPropertyStrings("model", "xiangshan-raw-linux"))
+    if revelator:
+        root.append(FdtPropertyWords("revelator,abi-version", [1]))
 
     chosen = FdtNode("chosen")
     if cmdline:
@@ -294,7 +297,8 @@ def configure_xiangshan_linux_workload(system, args: argparse.Namespace,
     if getattr(args, "dtb_filename", None):
         dtb_path = args.dtb_filename
     else:
-        dtb_path = generate_xiangshan_dtb(system, cmdline=cmdline)
+        dtb_path = generate_xiangshan_dtb(
+            system, cmdline=cmdline, revelator=getattr(args, "enable_revelator", False))
     system.workload.dtb_filename = dtb_path
 
 
@@ -457,6 +461,15 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
         if args.smt:
             cpu.numThreads = 2
         cpu.enableSpMT = args.enable_spmt
+        if getattr(args, "enable_revelator", False):
+            walker = cpu.mmu.dtb.walker
+            walker.enable_revelator = True
+            walker.revelator_predict_pt = not args.revelator_data_only
+            walker.revelator_tiers = args.revelator_tiers
+            walker.revelator_bandwidth_budget = args.revelator_bandwidth_budget
+            walker.revelator_placement_threshold = args.revelator_placement_threshold
+            walker.revelator_window_size = args.revelator_window_size
+            walker.revelator_journal_size = args.revelator_journal_size
         if args.enable_spmt:
             assert args.smt, "--enable-spmt requires --smt to be enabled"
             cpu.smtPregPolicy = 'Partitioned'
@@ -916,7 +929,7 @@ def build_xiangshan_system(args):
     return _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby)
 
 
-def xiangshan_system_init(*, smt=False):
+def xiangshan_system_init(*, smt=False, enable_revelator_option=False):
     _warn_if_deprecated_xiangshan_entrypoint()
     # Add args
     parser = argparse.ArgumentParser()
@@ -924,6 +937,25 @@ def xiangshan_system_init(*, smt=False):
     parser.set_defaults(smt=smt)
     Options.addXiangshanFSOptions(parser)
     Options.addXiangshanTraceOptions(parser)
+    if enable_revelator_option:
+        parser.add_argument(
+            "--enable-revelator", action="store_true", default=False,
+            help="Enable Revelator speculative walker requests (kmhv2)",
+        )
+        parser.add_argument("--revelator-data-only", action="store_true",
+                            help="Disable final-level PTE predictions")
+        parser.add_argument("--revelator-tiers", type=int, choices=range(1, 4),
+                            default=3, help="Data candidate tiers to consider")
+        parser.add_argument("--revelator-bandwidth-budget", type=int,
+                            choices=range(4), default=3,
+                            help="Maximum data requests per eligible miss")
+        parser.add_argument("--revelator-placement-threshold", type=int,
+                            default=0, help="Minimum placement rate in percent")
+        parser.add_argument("--revelator-window-size", type=int, default=64,
+                            help="Minimum allocation samples for tier filtering")
+        parser.add_argument("--revelator-journal-size", type=int, default=64,
+                            help="Maximum concurrent speculative walks")
+    parser.set_defaults(enable_revelator=False)
     parser.add_argument(
         "--enable-value-prediction",
         action="store_true",

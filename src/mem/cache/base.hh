@@ -510,7 +510,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
      * like a writeback), the original target packet came from a
      * non-caching source, or if we are performing a prefetch or LLSC.
      *
-     * @param cmd Command of the incoming requesting packet
+     * @param cmd Incoming request command
      * @return Whether we should allocate on the fill
      */
     inline bool allocOnFill(MemCmd cmd) const
@@ -521,6 +521,11 @@ class BaseCache : public ClockedObject, public CacheAccessor
             cmd == MemCmd::WriteReq ||
             cmd.isPrefetch() ||
             cmd.isLLSC();
+    }
+
+    bool allocOnFill(const PacketPtr pkt) const
+    {
+        return pkt->req->revelator ? cacheLevel == 2 : allocOnFill(pkt->cmd);
     }
 
     /**
@@ -960,6 +965,9 @@ class BaseCache : public ClockedObject, public CacheAccessor
      * @param blk Block to invalidate
      */
     void invalidateBlock(CacheBlk *blk);
+
+    bool hasRevelatorLine(CacheBlk *blk) const
+    { return !revelatorLines.empty() && revelatorLines.count(blk); }
 
     /**
      * Create a writeback request for the given block.
@@ -1424,7 +1432,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
     {
         MSHR *mshr = mshrQueue.allocate(pkt->getBlockAddr(blkSize), blkSize,
                                         pkt, time, order++,
-                                        allocOnFill(pkt->cmd));
+                                        allocOnFill(pkt));
 
         if (dcacheMainPipeEffectiveMSHRFull()) {
             setBlocked((BlockedCause)MSHRQueue_MSHRs);
@@ -1656,6 +1664,14 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     /** Packets forwarded as uncacheable writes and awaiting a response. */
     std::unordered_set<PacketPtr> outstandingUncacheableWrites;
+
+    // Only private L2 slots allocated exclusively for a pending prediction.
+    std::unordered_map<CacheBlk *, std::shared_ptr<RevelatorSpeculation>>
+        revelatorLines;
+    void releaseRevelatorLine(CacheBlk *blk);
+    void discardCanceledRevelatorLines();
+    EventFunctionWrapper revelatorDiscardEvent{
+        [this] { discardCanceledRevelatorLines(); }, name() + ".revelatorDiscard"};
 
     const unsigned cacheLevel{0};
 

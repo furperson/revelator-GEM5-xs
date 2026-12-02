@@ -593,7 +593,7 @@ BaseCache::handleTimingReqMiss(PacketPtr pkt, MSHR *mshr, CacheBlk *blk,
                 // port and also takes into account the additional
                 // delay of the xbar.
                 mshr->allocateTarget(pkt, forward_time, order++,
-                                     allocOnFill(pkt->cmd));
+                                     allocOnFill(pkt));
                 if (mshr->getNumTargets() >= numTarget) {
                     noTargetMSHR = mshr;
                     setBlocked(Blocked_NoTargets);
@@ -834,7 +834,8 @@ BaseCache::recvTimingReq(PacketPtr pkt)
 
     // Resolve this packet's hint after the tag result, before allocating or
     // merging its MSHR target. No global pipeline-indexed hint state is used.
-    pkt->lldpHint = prefetcher ? prefetcher->loadTrain(pkt, !satisfied) : lldp::Hint();
+    pkt->lldpHint = prefetcher && !pkt->req->revelator ?
+        prefetcher->loadTrain(pkt, !satisfied) : lldp::Hint();
 
     if (satisfied) {
         // notify before anything else as later handleTimingReqHit might turn
@@ -843,7 +844,8 @@ BaseCache::recvTimingReq(PacketPtr pkt)
             pkt->req->setPFDepth(blk->getXsMetadata().prefetchDepth);
         }
         DPRINTF(Cache, "Before hit notify, pkt has data: %i\n", pkt->hasData());
-        ppHit->notify(pkt);
+        if (!pkt->req->revelator)
+            ppHit->notify(pkt);
 
         bool first_acc_after_pf = false;
         if (prefetcher && blk && blk->wasPrefetched()) {
@@ -929,7 +931,8 @@ BaseCache::recvTimingReq(PacketPtr pkt)
 
         handleTimingReqMiss(pkt, blk, forward_time, request_time);
 
-        ppMiss->notify(pkt);
+        if (!pkt->req->revelator)
+            ppMiss->notify(pkt);
     }
 
 
@@ -1108,12 +1111,17 @@ BaseCache::recvTimingResp(PacketPtr pkt)
     Addr dcache_refill_addr = 0;
     bool dcache_refill_need_data_read = false;
 
+    const auto &prediction = initial_tgt->pkt->req->revelator;
+    const bool speculative_only = prediction && mshr->revelatorOnly();
+
     if (is_fill && !is_error) {
         DPRINTF(Cache, "Block for addr %#llx being updated in Cache\n",
                 pkt->getAddr());
 
         const bool allocate = (writeAllocator && mshr->wasWholeLineWrite) ?
-            writeAllocator->allocate() : mshr->allocOnFill();
+            writeAllocator->allocate() : prediction ?
+            mshr->revelatorAllocOnFill() : mshr->allocOnFill();
+        const bool had_block = blk != nullptr;
         const bool is_dcache_mainpipe_refill =
             allocate && (mshr->hasFromCPU() || mshr->hasFromPref());
         // Send allocated L1D fill/update traffic into the fake mainpipe.
@@ -1145,10 +1153,24 @@ BaseCache::recvTimingResp(PacketPtr pkt)
                 PrefetchSourceType::PF_NONE,
             &dcache_refill_need_data_read);
         assert(blk != nullptr);
-        if (prefetcher) {
-            prefetcher->notifyCachelineRefill(pkt->getAddr(), pkt->isSecure());
+        if (speculative_only && !had_block && blk != tempBlock &&
+            prediction->state() == RevelatorSpeculation::State::Pending) {
+            assert(cacheLevel == 2 && !blk->isSet(CacheBlk::DirtyBit));
+            const bool registered = revelatorLines.emplace(blk, prediction).second;
+            assert(registered && !prediction->onResolve);
+            prediction->onResolve = [this, blk](bool correct) {
+                if (correct) {
+                    releaseRevelatorLine(blk);
+                } else if (!revelatorDiscardEvent.scheduled()) {
+                    schedule(revelatorDiscardEvent, clockEdge(Cycles(1)));
+                }
+            };
         }
-        ppFill->notify(pkt);
+        if (!speculative_only) {
+            if (prefetcher)
+                prefetcher->notifyCachelineRefill(pkt->getAddr(), pkt->isSecure());
+            ppFill->notify(pkt);
+        }
     }
 
     // Don't want to promote the Locked RMW Read until
@@ -1233,7 +1255,10 @@ BaseCache::recvTimingResp(PacketPtr pkt)
 
         // if we used temp block, check to see if its valid and then clear it
         if (blk == tempBlock && tempBlock->isValid()) {
-            evictBlock(blk, writebacks);
+            if (speculative_only && !tempBlock->isSet(CacheBlk::DirtyBit))
+                invalidateBlock(tempBlock);
+            else
+                evictBlock(blk, writebacks);
         }
     }
 
@@ -2058,6 +2083,10 @@ BaseCache::access(PacketPtr pkt, CacheBlk *&blk, Cycles &lat,
     // Access block in the tags
     Cycles tag_latency(0);
     blk = tags->accessBlock(pkt, tag_latency);
+    // An ordinary access is already authorized. From this point it, not
+    // the prediction, owns the block (including a later write upgrade).
+    if (blk && !pkt->req->revelator && !pkt->isEviction())
+        releaseRevelatorLine(blk);
 
     DPRINTF(Cache, "%s for %s %s, block access lat %lu\n", __func__, pkt->print(),
             blk ? "hit " + blk->print() : "miss", tag_latency);
@@ -2304,7 +2333,7 @@ BaseCache::access(PacketPtr pkt, CacheBlk *&blk, Cycles &lat,
 
         satisfyRequest(pkt, blk);
         assert(!blk->needInvalidate());
-        if (exclusiveCacheInvalidate(pkt->fromCache(), blk)) {
+        if (!pkt->req->revelator && exclusiveCacheInvalidate(pkt->fromCache(), blk)) {
             blk->setPendingInvalidate();
         }
 
@@ -2577,8 +2606,40 @@ BaseCache::allocateBlock(
 }
 
 void
+BaseCache::releaseRevelatorLine(CacheBlk *blk)
+{
+    if (revelatorLines.empty())
+        return;
+    auto it = revelatorLines.find(blk);
+    if (it != revelatorLines.end()) {
+        it->second->onResolve = {};
+        revelatorLines.erase(it);
+    }
+}
+
+void
+BaseCache::discardCanceledRevelatorLines()
+{
+    PacketList writebacks;
+    for (auto it = revelatorLines.begin(); it != revelatorLines.end();) {
+        auto *blk = it->first;
+        const auto state = it++->second->state();
+        if (state != RevelatorSpeculation::State::Canceled)
+            continue;
+        if (writeBuffer.isFull()) {
+            schedule(revelatorDiscardEvent, clockEdge(Cycles(1)));
+            break;
+        }
+        assert(blk->isValid() && !blk->isSet(CacheBlk::DirtyBit));
+        evictBlock(blk, writebacks);
+        doWritebacks(writebacks, clockEdge(forwardLatency));
+    }
+}
+
+void
 BaseCache::invalidateBlock(CacheBlk *blk)
 {
+    releaseRevelatorLine(blk);
     static uint64_t _inval_cnt{0};
     // notify prefetcher to send some info to lower level per 128 cache invalidations
     if ((_inval_cnt++ % 128) == 127) {

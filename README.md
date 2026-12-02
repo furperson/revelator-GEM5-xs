@@ -349,6 +349,33 @@ tail -n 100 m5out/linux-demo/simout
 
 Successful execution prints `Hello, XiangShan!` and exits through `m5_exit`.
 
+#### Revelator on Kunminghu V2
+
+Use a DTB-free OpenSBI payload with Linux `revelator-ver1-7.3.5`
+(`01b2bb011`), `CONFIG_REVELATOR=y`, and a hart count matching the run.
+The model is opt-in, with Classic caches, 2 GiB of RAM, and Sv48:
+
+```sh
+./build/RISCV/gem5.opt -d m5out/revelator configs/example/kmhv2.py \
+    --raw-cpt --generic-rv-cpt=/path/to/fw_payload.bin --num-cpus=2 \
+    --mem-size=2GiB --disable-difftest --enable-revelator \
+    --command-line='console=hvc0 earlycon=sbi no5lvl transparent_hugepage=never revelator=data+pt'
+```
+
+The generated DTB advertises `revelator,abi-version = <1>`; a supplied
+`--dtb-filename` must declare it itself. `--revelator-data-only` matches
+the guest's `revelator=data` mode. Omit `--enable-revelator` but keep the
+guest mode for a placement-only comparison.
+
+Tier filtering uses the guest's cumulative successful placements,
+including fallback in the denominator. `--revelator-bandwidth-budget`
+caps data reads per walk; port backpressure drops additional predictions
+without retrying them. In-flight incorrect reads drain without installing
+a private line. Incorrect lines already installed solely for speculation
+are evicted from private L2. Lower caches can service the reads but do not
+allocate a speculative-only fill. Matching-address and response-timing
+counters in `stats.txt` are not cache-hit or speedup measurements.
+
 #### Easy to run
 Easy to run a single workload(not a checkpoint, just a single binary file)
 

@@ -48,6 +48,7 @@
 #include "arch/riscv/pma_checker.hh"
 #include "arch/riscv/pmp.hh"
 #include "arch/riscv/tlb.hh"
+#include "arch/riscv/revelator.hh"
 #include "base/statistics.hh"
 #include "base/types.hh"
 #include "mem/packet.hh"
@@ -84,6 +85,33 @@ namespace RiscvISA
 
         friend class WalkerPort;
         WalkerPort port;
+
+        struct RevelatorRecord
+        {
+            RevelatorCandidate candidate;
+            std::shared_ptr<RevelatorSpeculation> token;
+            bool pending = false;
+            bool arrived = false;
+            bool lineMatch = false;
+        };
+
+        // A resolved entry can outlive its demand WalkerState while a
+        // speculative response is still outstanding.
+        struct RevelatorWalk
+        {
+            uint64_t id = 0;
+            uint64_t generation = 0;
+            ThreadContext *tc = nullptr;
+            RequestPtr req;
+            BaseMMU::Mode mode = BaseMMU::Read;
+            TLB::TranslationContext context;
+            std::array<RevelatorRecord, 4> records;
+            unsigned count = 0;
+            unsigned pending = 0;
+            bool resolved = false;
+            Addr leafPte = 0;
+            Addr leafLine = 0;
+        };
 
         // State to track each walk of the page table
         class WalkerState
@@ -129,6 +157,12 @@ namespace RiscvISA
 
                 void markSquash() { squashed = true; }
             };
+
+            RevelatorWalk *revelator = nullptr;
+            void beginRevelator();
+            void issueRevelator();
+            void finishRevelator(Fault fault, bool squashed);
+
 
 
             std::list<RequestorState> requestors;
@@ -325,16 +359,43 @@ namespace RiscvISA
             statistics::Scalar ptwMemCount;
             statistics::Scalar ptwMemCycle;
             statistics::Formula ptwAvgMemLatency;
+            statistics::Scalar revelatorEligibleMisses;
+            statistics::Scalar revelatorIssuedData;
+            statistics::Scalar revelatorIssuedPt;
+            statistics::Scalar revelatorSkips;
+            statistics::Scalar revelatorFullMatches;
+            statistics::Scalar revelatorLineMatches;
+            statistics::Scalar revelatorCancellations;
+            statistics::Scalar revelatorInvalidations;
+            statistics::Scalar revelatorJournalOverflow;
+            statistics::Scalar revelatorFaults;
+            statistics::Scalar revelatorNoContext;
+            statistics::Scalar revelatorDuplicateCandidates;
+            statistics::Scalar revelatorResponseErrors;
+            statistics::Scalar revelatorEarlyMatches;
+            statistics::Scalar revelatorLateMatches;
         } stats;
 
         struct WalkerSenderState : public Packet::SenderState
         {
-            WalkerState * senderWalk;
-            WalkerSenderState(WalkerState * _senderWalk) :
-                senderWalk(_senderWalk) {}
+            WalkerState *senderWalk;
+            explicit WalkerSenderState(WalkerState *state)
+                : senderWalk(state)
+            {}
+        };
+
+        struct RevelatorSenderState : public Packet::SenderState
+        {
+            RevelatorWalk &walk;
+            const unsigned candidate;
+            RevelatorSenderState(RevelatorWalk &walk, unsigned candidate)
+                : walk(walk), candidate(candidate)
+            {}
         };
 
       public:
+        bool revelatorEnabled() const { return enableRevelator; }
+
         // Kick off the state machine.
         Fault start(Addr ppn, ThreadContext *_tc,
                     BaseMMU::Translation *translation, const RequestPtr &req,
@@ -393,6 +454,29 @@ namespace RiscvISA
         /** Number of PTW memory requests currently in flight. */
         unsigned outstandingPtwMemReqs;
 
+        const bool enableRevelator;
+        const bool revelatorPredictPt;
+        const Addr revelatorRamBase;
+        const Addr revelatorRamEnd;
+        const unsigned revelatorPageShift;
+        const unsigned revelatorLineSize;
+        const unsigned revelatorDataTiers;
+        const unsigned revelatorDataBudget;
+        const unsigned revelatorPlacementThreshold;
+        const unsigned revelatorWindowSize;
+        const RequestorID revelatorRequestorId;
+        const AddrRangeList revelatorRamRanges;
+        const AddrRangeList revelatorRomRanges;
+        std::vector<RevelatorWalk> revelatorJournal;
+        uint64_t nextRevelatorWalkId = 0;
+        unsigned revelatorActiveWalks = 0;
+        bool revelatorPortBlocked = false;
+
+        bool revelatorContextValid(const RevelatorWalk &walk);
+        DrainState drain() override;
+        void releaseRevelator(RevelatorWalk &walk);
+        void recvRevelator(PacketPtr pkt, RevelatorSenderState &sender);
+
         void updatePtwMemCycleStats();
         bool ptwLevelAvailable(WalkerState *state, int level) const;
         bool reservePtwLevel(WalkerState *state, int level);
@@ -426,7 +510,7 @@ namespace RiscvISA
         // Functions for dealing with packets.
         bool recvTimingResp(PacketPtr pkt);
         void recvReqRetry();
-        bool sendTiming(WalkerState * sendingState, PacketPtr pkt);
+        bool sendTiming(WalkerState *sendingState, PacketPtr pkt);
         bool usePtwLevelLimitForStart(bool from_forward_pre_req,
                                       bool from_back_pre_req,
                                       bool is_prefetch) const;
@@ -482,6 +566,23 @@ namespace RiscvISA
             ptwMissQueueHeadRequeued(false),
             lastPtwMemCycleTick(0),
             outstandingPtwMemReqs(0),
+            enableRevelator(params.enable_revelator),
+            revelatorPredictPt(params.revelator_predict_pt),
+            revelatorRamBase(params.revelator_ram_base),
+            revelatorRamEnd(params.revelator_ram_end),
+            revelatorPageShift(params.revelator_page_shift),
+            revelatorLineSize(params.revelator_line_size),
+            revelatorDataTiers(params.revelator_tiers),
+            revelatorDataBudget(params.revelator_bandwidth_budget),
+            revelatorPlacementThreshold(params.revelator_placement_threshold),
+            revelatorWindowSize(params.revelator_window_size),
+            revelatorRequestorId(enableRevelator ?
+                sys->getRequestorId(this, "revelator") : requestorId),
+            revelatorRamRanges(enableRevelator ?
+                sys->getPhysMem().getConfAddrRanges() : AddrRangeList{}),
+            revelatorRomRanges(enableRevelator ?
+                sys->getShadowRomRanges() : AddrRangeList{}),
+            revelatorJournal(enableRevelator ? params.revelator_journal_size : 0),
             doL2TLBHitEvent([this]{dol2TLBHit();},name())
         {
         }

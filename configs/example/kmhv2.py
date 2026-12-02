@@ -6,6 +6,7 @@ from m5.defines import buildEnv
 from m5.objects import *
 from m5.util import addToPath, fatal, warn
 from m5.util.fdthelper import *
+from m5.util.convert import toMemorySize
 
 addToPath('../')
 addToPath('../../')
@@ -22,7 +23,7 @@ from util.solver.runtime.integration import maybe_handle_solver_runtime
 
 if __name__ == '__m5_main__':
 
-    args = xiangshan_system_init()
+    args = xiangshan_system_init(enable_revelator_option=True)
 
     if args.enable_spmt: 
         fatal("--enable-spmt is not supported by this entry point; "
@@ -38,6 +39,18 @@ if __name__ == '__m5_main__':
     args.l2_wrapper_hwp_type = "L2CompositeWithWorkerPrefetcher"
     args.kmh_align = True
     assert not args.external_memory_system
+    if args.enable_revelator:
+        if (args.ruby or args.xiangshan_ecore or args.functional_tlb or
+                args.enable_difftest or getattr(args, "enable_trace_mode", False)):
+            fatal("Revelator requires KMH V2 Classic timing MMU without difftest")
+        if toMemorySize(args.mem_size) != 2 * 1024**3:
+            fatal("Revelator ABI v1 requires 2 GiB RAM at 0x80000000")
+        if args.cacheline_size != 64:
+            fatal("Revelator ABI v1 requires 64-byte cache lines")
+        if not (0 <= args.revelator_placement_threshold <= 100 and
+                args.revelator_window_size > 0 and
+                args.revelator_journal_size > 0):
+            fatal("Invalid Revelator threshold, window, or journal size")
 
     test_mem_mode = 'timing'
 
@@ -49,6 +62,8 @@ if __name__ == '__m5_main__':
         FutureClass = None
 
     test_sys = build_xiangshan_system(args)
+    if args.enable_revelator and not test_sys.workload.dtb_filename:
+        configure_xiangshan_linux_workload(test_sys, args)
 
     root = Root(full_system=True, system=test_sys)
     if maybe_handle_solver_runtime(root, args):

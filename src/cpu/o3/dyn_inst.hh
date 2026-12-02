@@ -1662,7 +1662,8 @@ class DynInst : public ExecContext, public RefCounted
                 return;
         }
 
-        DPRINTF(RiscvMisc, "Push misc reg %i: %#lx\n", misc_reg, val);
+        // The ISA logs committed values and decides what may be disclosed.
+        DPRINTF(RiscvMisc, "Push misc reg %i\n", misc_reg);
         _destMiscRegIdx.push_back(misc_reg);
         _destMiscRegVal.push_back(val);
     }

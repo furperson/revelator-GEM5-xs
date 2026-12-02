@@ -475,7 +475,9 @@ def template CSRExecute {{
         auto olddata_all = olddata;
 
         olddata &= visibleMask;
-        DPRINTF(RiscvMisc, "Reading CSR %s: %#x\n", csrName, olddata);
+        if (csr != CSR_REVELATOR_SECRET) {
+            DPRINTF(RiscvMisc, "Reading CSR %s: %#x\n", csrName, olddata);
+        }
         data = olddata;
         bool write = false;
 
@@ -489,9 +491,11 @@ def template CSRExecute {{
         // is unchanged. Pure CSRRS/CSRRC reads must not write back FCSR.
         // CSRRW/CSRRWI always write, including rs1=x0 or zimm=0;
         // the shared decoder's write flag covers CSRRS/CSRRC suppression.
-        const bool fpCsrWrite = (write || bits(machInst, 13, 12) == 1) &&
-            (csr == CSR_FFLAGS || csr == CSR_FRM || csr == CSR_FCSR);
-        if (data != olddata || fpCsrWrite || csr == CSR_VCSR) {
+        const bool csrWrite = write || bits(machInst, 13, 12) == 1;
+        const bool sideEffectWrite = csrWrite &&
+            (csr == CSR_FFLAGS || csr == CSR_FRM || csr == CSR_FCSR ||
+             csr == CSR_REVELATOR_CONTROL);
+        if (data != olddata || sideEffectWrite || csr == CSR_VCSR) {
             if (bits(csr, 11, 10) == 0x3) {
                 return std::make_shared<IllegalInstFault>(
                         csprintf("CSR %s is read-only\n", csrName), machInst);
@@ -501,8 +505,10 @@ def template CSRExecute {{
             // olddata and data only contain the bits visable
             // in current privilige level.
             newdata_all = (olddata_all & ~visibleMask) | data;
-            DPRINTF(RiscvMisc, "Writing %#x to CSR %s.\n",
-                    newdata_all, csrName);
+            if (csr != CSR_REVELATOR_SECRET) {
+                DPRINTF(RiscvMisc, "Writing %#x to CSR %s.\n",
+                        newdata_all, csrName);
+            }
             switch (csr) {
               case CSR_FCSR:
                 xc->setMiscReg(MISCREG_FFLAGS, bits(data, 4, 0));
@@ -527,6 +533,10 @@ def template CSRExecute {{
                 xc->setMiscReg(effectiveMiscReg, data);
                 break;
             }
+        }
+        // Do not put the previous SECRET value in the instruction trace.
+        if (csr == CSR_REVELATOR_SECRET) {
+            traceData = nullptr;
         }
         %(op_wb)s;
         return NoFault;

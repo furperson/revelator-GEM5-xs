@@ -30,6 +30,7 @@
 
 #include "arch/riscv/isa.hh"
 
+#include <algorithm>
 #include <ctime>
 #include <set>
 #include <sstream>
@@ -37,12 +38,14 @@
 #include "arch/riscv/interrupts.hh"
 #include "arch/riscv/mmu.hh"
 #include "arch/riscv/pagetable.hh"
+#include "arch/riscv/pagetable_walker.hh"
 #include "arch/riscv/pmp.hh"
 #include "arch/riscv/regs/float.hh"
 #include "arch/riscv/regs/int.hh"
 #include "arch/riscv/regs/misc.hh"
 #include "arch/riscv/regs/renameable_misc.hh"
 #include "arch/riscv/regs/vector.hh"
+#include "arch/riscv/revelator.hh"
 #include "base/bitfield.hh"
 #include "base/compiler.hh"
 #include "base/logging.hh"
@@ -111,7 +114,102 @@ matrixWriteBlob(ThreadContext *tc, Addr addr, const void *src, size_t size)
     return NoFault;
 }
 
+bool
+revelatorEnabled(ThreadContext *tc, RegVal virtualMode)
+{
+    if (!FullSystem || !tc || virtualMode != 0)
+        return false;
+
+    auto *mmu = static_cast<MMU *>(tc->getMMUPtr());
+    auto *walker = mmu ? mmu->getDataWalker() : nullptr;
+    return walker && walker->revelatorEnabled();
+}
+
+void
+revelatorClearBinding(std::vector<RegVal> &regs)
+{
+    if (regs[MISCREG_REVELATOR_ACTIVE] == 0)
+        return;
+    regs[MISCREG_REVELATOR_ACTIVE] = 0;
+    std::fill(regs.begin() + MISCREG_REVELATOR_BOUND_MM_ID,
+              regs.begin() + MISCREG_REVELATOR_BOUND_FALLBACK + 1, 0);
+}
+
+void
+revelatorControlWrite(std::vector<RegVal> &regs, RevelatorCommand command)
+{
+    switch (command) {
+      case RevelatorCommand::Disable:
+        revelatorClearBinding(regs);
+        std::fill(regs.begin() + MISCREG_REVELATOR_MM_ID,
+                  regs.begin() + MISCREG_REVELATOR_FALLBACK + 1, 0);
+        break;
+      case RevelatorCommand::Bind: {
+        const RegVal satp = regs[MISCREG_REVELATOR_SATP];
+        RevelatorContext context;
+        context.generation = regs[MISCREG_REVELATOR_GENERATION];
+        if (satp != regs[MISCREG_SATP] ||
+            !context.commit(regs[MISCREG_REVELATOR_MM_ID],
+                            regs[MISCREG_REVELATOR_SECRET], satp,
+                            {regs[MISCREG_REVELATOR_FALLBACK],
+                             regs[MISCREG_REVELATOR_TIER1],
+                             regs[MISCREG_REVELATOR_TIER2],
+                             regs[MISCREG_REVELATOR_TIER3]})) {
+            revelatorClearBinding(regs);
+            break;
+        }
+        regs[MISCREG_REVELATOR_GENERATION] = context.generation;
+        regs[MISCREG_REVELATOR_BOUND_MM_ID] = context.mmId;
+        regs[MISCREG_REVELATOR_BOUND_SECRET] = context.secret;
+        regs[MISCREG_REVELATOR_BOUND_SATP] = context.satp;
+        regs[MISCREG_REVELATOR_BOUND_TIER1] = context.dataCounters[1];
+        regs[MISCREG_REVELATOR_BOUND_TIER2] = context.dataCounters[2];
+        regs[MISCREG_REVELATOR_BOUND_TIER3] = context.dataCounters[3];
+        regs[MISCREG_REVELATOR_BOUND_FALLBACK] = context.dataCounters[0];
+        regs[MISCREG_REVELATOR_ACTIVE] = 1;
+        break;
+      }
+      case RevelatorCommand::Refresh:
+        if (regs[MISCREG_REVELATOR_ACTIVE]) {
+            // The simulator sees either the old or new four-counter snapshot.
+            std::copy_n(regs.begin() + MISCREG_REVELATOR_TIER1, 4,
+                        regs.begin() + MISCREG_REVELATOR_BOUND_TIER1);
+        }
+        break;
+      default:
+        // Unknown commands never publish staged data.
+        break;
+    }
+}
+
 } // namespace
+
+bool
+revelatorGetContext(const ThreadContext *tc, RevelatorContext &out)
+{
+    out.clear();
+    if (!tc || tc->readMiscRegNoEffect(MISCREG_REVELATOR_ACTIVE) == 0 ||
+        tc->readMiscRegNoEffect(MISCREG_REVELATOR_CONTROL) == 0) {
+        return false;
+    }
+
+    out.valid = true;
+    out.mmId = tc->readMiscRegNoEffect(MISCREG_REVELATOR_BOUND_MM_ID);
+    out.secret = tc->readMiscRegNoEffect(MISCREG_REVELATOR_BOUND_SECRET);
+    out.satp = tc->readMiscRegNoEffect(MISCREG_REVELATOR_BOUND_SATP);
+    out.generation = tc->readMiscRegNoEffect(MISCREG_REVELATOR_GENERATION);
+    out.dataCounters[0] = tc->readMiscRegNoEffect(MISCREG_REVELATOR_BOUND_FALLBACK);
+    out.dataCounters[1] = tc->readMiscRegNoEffect(MISCREG_REVELATOR_BOUND_TIER1);
+    out.dataCounters[2] = tc->readMiscRegNoEffect(MISCREG_REVELATOR_BOUND_TIER2);
+    out.dataCounters[3] = tc->readMiscRegNoEffect(MISCREG_REVELATOR_BOUND_TIER3);
+
+    if (!out.canBind() ||
+        tc->readMiscRegNoEffect(MISCREG_SATP) != out.satp) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
 
 [[maybe_unused]] const std::array<const char *, NUM_MISC_AND_HELPER_REGS> MiscRegNames = {{
     [MISCREG_PRV]           = "PRV",
@@ -329,6 +427,25 @@ matrixWriteBlob(ThreadContext *tc, Addr addr, const void *src, size_t size)
 
     [MISCREG_STIMECMP]      = "STIMECMP",
     [MISCREG_VSTIMECMP]     = "VSTIMECMP",
+
+    [MISCREG_REVELATOR_CONTROL] = "REVELATOR_CONTROL",
+    [MISCREG_REVELATOR_MM_ID] = "REVELATOR_MM_ID",
+    [MISCREG_REVELATOR_SECRET] = "REVELATOR_SECRET",
+    [MISCREG_REVELATOR_SATP] = "REVELATOR_SATP",
+    [MISCREG_REVELATOR_TIER1] = "REVELATOR_TIER1",
+    [MISCREG_REVELATOR_TIER2] = "REVELATOR_TIER2",
+    [MISCREG_REVELATOR_TIER3] = "REVELATOR_TIER3",
+    [MISCREG_REVELATOR_FALLBACK] = "REVELATOR_FALLBACK",
+    [MISCREG_REVELATOR_ACTIVE] = "REVELATOR_ACTIVE",
+    [MISCREG_REVELATOR_GENERATION] = "REVELATOR_GENERATION",
+    [MISCREG_REVELATOR_BOUND_MM_ID] = "REVELATOR_BOUND_MM_ID",
+    [MISCREG_REVELATOR_BOUND_SECRET] = "REVELATOR_BOUND_SECRET",
+    [MISCREG_REVELATOR_BOUND_SATP] = "REVELATOR_BOUND_SATP",
+    [MISCREG_REVELATOR_BOUND_TIER1] = "REVELATOR_BOUND_TIER1",
+    [MISCREG_REVELATOR_BOUND_TIER2] = "REVELATOR_BOUND_TIER2",
+    [MISCREG_REVELATOR_BOUND_TIER3] = "REVELATOR_BOUND_TIER3",
+    [MISCREG_REVELATOR_BOUND_FALLBACK] = "REVELATOR_BOUND_FALLBACK",
+
     [MISCREG_FFLAGS_EXE]    = "FFLAGS_EXE",
 }};
 
@@ -598,14 +715,28 @@ ISA::readMiscRegNoEffect(int misc_reg) const
         panic("Illegal CSR index %#x\n", misc_reg);
         return -1;
     }
-    DPRINTF(RiscvMisc, "Reading MiscReg %s (%d): %#x.\n",
-            MiscRegNames[misc_reg], misc_reg, miscRegFile[misc_reg]);
+    if (misc_reg == MISCREG_REVELATOR_CONTROL) {
+        return revelatorEnabled(tc, miscRegFile[MISCREG_VIRMODE]) ?
+            RevelatorAbiVersion : 0;
+    }
+    if (misc_reg < MISCREG_REVELATOR_CONTROL) {
+        DPRINTF(RiscvMisc, "Reading MiscReg %s (%d): %#x.\n",
+                MiscRegNames[misc_reg], misc_reg, miscRegFile[misc_reg]);
+    }
     return miscRegFile[misc_reg];
 }
 
 RegVal
 ISA::readMiscReg(int misc_reg)
 {
+    if (misc_reg >= MISCREG_REVELATOR_CONTROL &&
+        misc_reg <= MISCREG_REVELATOR_FALLBACK) {
+        if (misc_reg != MISCREG_REVELATOR_CONTROL &&
+            !revelatorEnabled(tc, miscRegFile[MISCREG_VIRMODE])) {
+            return 0;
+        }
+        return readMiscRegNoEffect(misc_reg);
+    }
     int v = readMiscRegNoEffect(MISCREG_VIRMODE);
     auto pm = readMiscRegNoEffect(MISCREG_PRV);
     if ((v == 1) && (misc_reg == MISCREG_SSCRATCH)) {
@@ -780,14 +911,34 @@ ISA::setMiscRegNoEffect(int misc_reg, RegVal val)
         // Illegal CSR
         panic("Illegal CSR index %#x\n", misc_reg);
     }
-    DPRINTF(RiscvMisc, "Setting MiscReg %s (%d) to %#x.\n",
-            MiscRegNames[misc_reg], misc_reg, val);
+    if (misc_reg == MISCREG_SATP &&
+        miscRegFile[MISCREG_REVELATOR_ACTIVE] &&
+        val != miscRegFile[MISCREG_SATP]) {
+        revelatorClearBinding(miscRegFile);
+    }
+    if (misc_reg < MISCREG_REVELATOR_CONTROL) {
+        DPRINTF(RiscvMisc, "Setting MiscReg %s (%d) to %#x.\n",
+                MiscRegNames[misc_reg], misc_reg, val);
+    }
     miscRegFile[misc_reg] = val;
 }
 
 void
 ISA::setMiscReg(int misc_reg, RegVal val)
 {
+    if (misc_reg >= MISCREG_REVELATOR_CONTROL && misc_reg < NUM_MISCREGS) {
+        if (misc_reg > MISCREG_REVELATOR_FALLBACK ||
+            !revelatorEnabled(tc, miscRegFile[MISCREG_VIRMODE])) {
+            return;
+        }
+        if (misc_reg == MISCREG_REVELATOR_CONTROL) {
+            revelatorControlWrite(miscRegFile,
+                                  static_cast<RevelatorCommand>(val));
+        } else {
+            miscRegFile[misc_reg] = val;
+        }
+        return;
+    }
     int v = readMiscReg(MISCREG_VIRMODE);
     if (misc_reg == MISCREG_STATUS) {
         DPRINTF(RiscvMisc, "setMiscReg: setting status with %#lx\n", val);

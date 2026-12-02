@@ -65,6 +65,7 @@
 #include "cpu/o3/dyn_inst_xsmeta.hh"
 #include "enums/PrefetchSourceType.hh"
 #include "mem/htm.hh"
+#include "mem/revelator_speculation.hh"
 #include "sim/cur_tick.hh"
 
 namespace gem5
@@ -141,6 +142,9 @@ class Request
     typedef uint64_t FlagsType;
     typedef uint8_t ArchFlagsType;
     typedef gem5::Flags<FlagsType> Flags;
+
+    /** Optional ownership and verdict of a Revelator timing read. */
+    std::shared_ptr<RevelatorSpeculation> revelator;
 
     enum : FlagsType
     {
@@ -617,7 +621,7 @@ class Request
     std::unique_ptr<ScalarReadBytes> scalarReadGolden;
 
     Request(const Request& other)
-        : _paddr(other._paddr), _size(other._size),
+        : revelator(other.revelator), _paddr(other._paddr), _size(other._size),
           _byteEnable(other._byteEnable),
           _requestorId(other._requestorId),
           _flags(other._flags),

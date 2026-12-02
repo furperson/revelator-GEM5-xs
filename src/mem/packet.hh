@@ -639,7 +639,8 @@ class Packet : public Printable
 
     bool isRead() const              { return cmd.isRead(); }
     bool isWrite() const             { return cmd.isWrite(); }
-    bool isDemand() const            { return cmd.isDemand(); }
+    bool isDemand() const
+    { return cmd.isDemand() && !(req && req->revelator); }
     bool isUpgrade()  const          { return cmd.isUpgrade(); }
     bool isRequest() const           { return cmd.isRequest(); }
     bool isResponse() const          { return cmd.isResponse(); }
