@@ -1298,7 +1298,11 @@ Cache::handleSnoop(PacketPtr pkt, CacheBlk *blk, bool is_timing,
         DPRINTF(Cache, "%s: need response: %i, cache responding: %i, deferring mshr: %lx, responding by: %lx\n",
                 __func__, pkt->needsResponse(), pkt->cacheResponding(), (uint64_t)deferring_mshr,
                 (uint64_t)pkt->getCacheRespondingBy());
-        if (pkt->needsResponse() && deferring_mshr && (uint64_t)deferring_mshr == pkt->getCacheRespondingBy()) {
+        // A deferred snoop can be claimed by an upper cache after we
+        // transfer the dirty line to its pending writable request.
+        if (pkt->needsResponse() && !pkt->cacheResponding() &&
+            deferring_mshr &&
+            (uint64_t)deferring_mshr == pkt->getCacheRespondingBy()) {
             respond = true;
             DPRINTF(Cache, "%s: respond because mshr %lx has promised to respond\n", __func__,
                     (uint64_t)deferring_mshr);
