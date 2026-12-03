@@ -736,6 +736,14 @@ TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t transla
         }
     }
 
+    if (newEntry && !newEntry->isCompressed &&
+        newEntry->logBytes != entry.logBytes) {
+        // A prefix hit can cover a different page size. Replace its trie
+        // entry instead of updating the PPN under the old prefix.
+        remove(newEntry - tlb.data());
+        newEntry = nullptr;
+    }
+
     if (newEntry) {
         if (entry.isCompressed && translateMode == direct &&
             newEntry->isCompressed && newEntry->l1CompressedNarrow)
@@ -766,7 +774,9 @@ TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t transla
             newEntry->vaddr = new_entry_base;
         }
 
-        // update PTE flags (maybe we set the dirty/writable flag)
+        // Keep the physical page and the PTE in sync on a refill.
+        if (!newEntry->isCompressed)
+            newEntry->paddr = entry.paddr;
         newEntry->pte = entry.pte;
         Addr newEntryAddr = buildKey(newEntry->vaddr, newEntry->asid, translateMode);
         Addr vpnAddr = buildKey(entry.vaddr, entry.asid, translateMode);
@@ -906,6 +916,8 @@ TLB::L2TLBInsertIn(Addr vpn, const TlbEntry &entry, int choose, EntryList *List,
         return newEntry;
     }
     if (newEntry) {
+        // Line fills also revisit previously invalid neighboring PTEs.
+        newEntry->paddr = entry.paddr;
         newEntry->pte = entry.pte;
         if (newEntry->vaddr != vpn) {
             Addr newEntryAddr = ((buildKey(newEntry->vaddr, newEntry->asid, translateMode) >> 12) << 12);
