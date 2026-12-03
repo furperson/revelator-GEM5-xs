@@ -208,11 +208,12 @@ SnoopFilter::lookupSnoop(Packet* cpkt)
     if (!is_hit)
         return snoopDown(lookupLatency);
 
-    // If pf snoop hits, we always want to keep the hit block in upper level caches and suppress the pf req.
-
-    if (is_hit && cpkt->req->isPrefetch()) {
+    // HardPFReq is a presence probe: an upper copy can squash it. A
+    // ReadExReq or other coherent miss derived from a prefetch still
+    // needs to snoop owners, even though its Request is marked prefetch.
+    if (cpkt->cmd == MemCmd::HardPFReq) {
         cpkt->setBlockCached();
-        DPRINTF(SnoopFilter, "%s: Suppress snoop from prefetch: %s, and mark it as cached\n", __func__,
+        DPRINTF(SnoopFilter, "%s: Squashing hardware prefetch probe: %s\n",
                 cpkt->print());
         return snoopDown(lookupLatency);
     }
@@ -311,17 +312,14 @@ SnoopFilter::updateSnoopResponse(const Packet* cpkt,
 }
 
 void
-SnoopFilter::updateSnoopForward(const Packet* cpkt,
+SnoopFilter::updateSnoopForward(Addr addr, bool secure, bool has_sharers,
         const ResponsePort& rsp_port, const RequestPort& req_port)
 {
-    DPRINTF(SnoopFilter, "%s: rsp %s req %s packet %s\n",
-            __func__, rsp_port.name(), req_port.name(), cpkt->print());
+    DPRINTF(SnoopFilter, "%s: rsp %s req %s addr %#llx\n",
+            __func__, rsp_port.name(), req_port.name(), addr);
 
-    assert(cpkt->isResponse());
-    assert(cpkt->cacheResponding());
-
-    Addr line_addr = cpkt->getBlockAddr(linesize);
-    if (cpkt->isSecure()) {
+    Addr line_addr = addr & ~Addr(linesize - 1);
+    if (secure) {
         line_addr |= LineSecure;
     }
     auto sf_it = cachedLocations.find(line_addr);
@@ -334,7 +332,7 @@ SnoopFilter::updateSnoopForward(const Packet* cpkt,
     // If the snoop response has no sharers the line is passed in
     // Modified state, and we know that there are no other copies, or
     // they will all be invalidated imminently
-    if (!cpkt->hasSharers()) {
+    if (!has_sharers) {
         SnoopItem& sf_item = sf_it->second;
 
         DPRINTF(SnoopFilter, "%s:   old SF value %x.%x\n",

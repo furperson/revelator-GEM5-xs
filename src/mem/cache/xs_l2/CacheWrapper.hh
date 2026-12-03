@@ -53,6 +53,9 @@ class CacheWrapper : public ClockedObject
         void recvReqRetry() override {
           return owner->memSidePortRecvReqRetry();
         }
+        void recvRetrySnoopResp() override {
+          owner->inner_mem_port.sendRetrySnoopResp();
+        }
         void recvTimingSnoopReq(PacketPtr pkt) override {
           return owner->memSidePortRecvTimingSnoopReq(pkt);
         }

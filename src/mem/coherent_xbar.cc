@@ -578,8 +578,11 @@ CoherentXBar::recvTimingSnoopReq(PacketPtr pkt, PortID mem_side_port_id)
     snoops++;
     snoopTraffic += pkt_size;
 
-    // we should only see express snoops from caches
-    assert(pkt->isExpressSnoop());
+    // Caches send express snoops, but a peer crossbar can snoop us
+    // synchronously with the original timing request.
+    assert(pkt->isExpressSnoop() ||
+           dynamic_cast<const CoherentXBarResponsePort *>(
+               &memSidePorts[mem_side_port_id]->getPeer()) != nullptr);
 
     // set the packet header and payload delay, for now use forward latency
     // @todo Assess the choice of latency further
@@ -678,6 +681,9 @@ CoherentXBar::recvTimingSnoopResp(PacketPtr pkt, PortID cpu_side_port_id)
     // responses are never express snoops
     assert(!pkt->isExpressSnoop());
 
+    const Tick old_header_delay = pkt->headerDelay;
+    const Tick old_payload_delay = pkt->payloadDelay;
+
     // a snoop response sees the snoop response latency, and if it is
     // forwarded as a normal response, the response latency
     Tick xbar_delay =
@@ -696,18 +702,27 @@ CoherentXBar::recvTimingSnoopResp(PacketPtr pkt, PortID cpu_side_port_id)
         // e.g. coming from the L1 and going to the L2, and it should
         // be forwarded as a snoop response
 
-        if (snoopFilter) {
-            // update the probe filter so that it can properly track the line
-            snoopFilter->updateSnoopForward(pkt,
-                            *cpuSidePorts[cpu_side_port_id],
-                            *memSidePorts[dest_port_id]);
+        // The peer owns the packet on success. Save the filter metadata
+        // before sending, but only update the filter after acceptance.
+        assert(pkt->isResponse() && pkt->cacheResponding());
+        const Addr addr = pkt->getAddr();
+        const bool secure = pkt->isSecure();
+        const bool has_sharers = pkt->hasSharers();
+        if (!memSidePorts[dest_port_id]->sendTimingSnoopResp(pkt)) {
+            pkt->headerDelay = old_header_delay;
+            pkt->payloadDelay = old_payload_delay;
+            DPRINTF(CoherentXBar, "%s: src %s packet %s RETRY\n",
+                    __func__, src_port->name(), pkt->print());
+            snoopLayers[dest_port_id]->failedTiming(src_port,
+                                                   clockEdge(Cycles(1)));
+            return false;
         }
-
-        [[maybe_unused]] bool success =
-            memSidePorts[dest_port_id]->sendTimingSnoopResp(pkt);
+        if (snoopFilter) {
+            snoopFilter->updateSnoopForward(addr, secure, has_sharers,
+                            *src_port, *memSidePorts[dest_port_id]);
+        }
         pktCount[cpu_side_port_id][dest_port_id]++;
         pktSize[cpu_side_port_id][dest_port_id] += pkt_size;
-        assert(success);
 
         snoopLayers[dest_port_id]->succeededTiming(packetFinishTime);
     } else {
@@ -788,9 +803,6 @@ CoherentXBar::forwardTiming(PacketPtr pkt, PortID exclude_cpu_side_port_id,
 void
 CoherentXBar::recvReqRetry(PortID mem_side_port_id)
 {
-    // responses and snoop responses never block on forwarding them,
-    // so the retry will always be coming from a port to which we
-    // tried to forward a request
     reqLayers[mem_side_port_id]->recvRetry();
 }
 
@@ -1037,7 +1049,8 @@ CoherentXBar::forwardAtomic(PacketPtr pkt, PortID exclude_cpu_side_port_id,
             if (source_mem_side_port_id != InvalidPortID) {
                 // Getting a response for a snoop from below
                 assert(exclude_cpu_side_port_id == InvalidPortID);
-                snoopFilter->updateSnoopForward(pkt, *p,
+                snoopFilter->updateSnoopForward(pkt->getAddr(),
+                             pkt->isSecure(), pkt->hasSharers(), *p,
                              *memSidePorts[source_mem_side_port_id]);
             } else {
                 // Getting a response for a request from above
