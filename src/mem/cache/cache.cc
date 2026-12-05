@@ -1094,8 +1094,8 @@ Cache::evictBlock(CacheBlk *blk)
 PacketPtr
 Cache::cleanEvictBlk(CacheBlk *blk)
 {
-    assert(!writebackClean);
     assert(blk && blk->isValid() && !blk->isSet(CacheBlk::DirtyBit));
+    assert(!writebackClean || hasRevelatorLine(blk));
 
     // Creating a zero sized write, a message to the snoop filter
     RequestPtr req = std::make_shared<Request>(
