@@ -1184,12 +1184,11 @@ Walker::WalkerState::startWalk(Addr ppn, int f_level, bool from_l2tlb,
         sendPackets();
         issueRevelator();
     } else {
-        if (translateMode == twoStageMode)
-            assert(0);
+        panic_if(translateMode == twoStageMode,
+                 "Atomic walks do not support two-stage translation");
         do {
             walker->port.sendAtomic(read);
             PacketPtr write = NULL;
-            assert(translateMode == twoStageMode);
             fault = stepWalk(write);
             assert(fault == NoFault || read == NULL);
             state = nextState;

@@ -496,13 +496,23 @@ ISA::copyRegsFrom(ThreadContext *src)
     tc->pcState(src->pcState());
 }
 
+static constexpr RegVal MisaH = 1ULL << ('H' - 'A');
+static constexpr RegVal MisaV = 1ULL << ('V' - 'A');
+
+static RegVal
+configuredMisa(const RiscvISAParams &p)
+{
+    return 0x80000000003411afULL &
+        ~(p.enable_h ? 0 : MisaH) & ~(p.enable_v ? 0 : MisaV);
+}
+
 void ISA::clear()
 {
     std::fill(miscRegFile.begin(), miscRegFile.end(), 0);
     resetMatrixState();
 
     miscRegFile[MISCREG_PRV] = PRV_M;
-    miscRegFile[MISCREG_ISA] = 0x80000000003411af;
+    miscRegFile[MISCREG_ISA] = configuredMisa(static_cast<const Params &>(params()));
     miscRegFile[MISCREG_IMPID] = 0;
     miscRegFile[MISCREG_MIDELEG] = ((1 << 12) | (1 << 10) | (1 << 6) | (1 << 2));
     if (FullSystem) {
@@ -1320,6 +1330,9 @@ ISA::unserialize(CheckpointIn &cp)
 {
     DPRINTF(Checkpoint, "Unserializing Riscv Misc Registers\n");
     UNSERIALIZE_CONTAINER(miscRegFile);
+    const RegVal expected_misa = configuredMisa(static_cast<const Params &>(params()));
+    fatal_if((miscRegFile.at(MISCREG_ISA) ^ expected_misa) & (MisaH | MisaV),
+             "RISC-V checkpoint H/V extensions do not match the configured ISA");
 
     const size_t savedMiscRegCount = miscRegFile.size();
     if (savedMiscRegCount < NUM_MISCREGS)

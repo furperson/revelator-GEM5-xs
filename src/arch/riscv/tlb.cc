@@ -1919,7 +1919,7 @@ TLB::L2TLBSendRequest(Fault fault, TlbEntry *e_l2tlb, const RequestPtr &req,
     const bool is_prefetch = req->isPrefetch();
 
     if (hitInSp) {
-        if (fault == NoFault) {
+        if (fault == NoFault && translation != nullptr) {
             paddr = e_l2tlb->paddr << PageShift | (vaddr & mask(e_l2tlb->logBytes));
             walker->doL2TLBHitSchedule(req, tc, translation, mode, paddr, *e_l2tlb,
                                        direct, captureTranslationContext(tc, req, mode), 1);
@@ -2490,7 +2490,7 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
             fault = L2TLBCheck(e[L_L2L0]->pte, L2L0CheckLevel, status, pmode, vaddr, mode, req, false, false);
             if (hitInSp) {
                 e[0] = e[L_L2L0];
-                if (fault == NoFault) {
+                if (fault == NoFault && translation != nullptr) {
                     paddr = e[0]->paddr << PageShift | (vaddr & mask(e[0]->logBytes));
                     DPRINTF(TLBVerbosel2, "vaddr %#x,paddr %#x,pc %#x\n", vaddr, paddr, req->getPC());
                     walker->doL2TLBHitSchedule(req, tc, translation, mode, paddr,
@@ -3037,28 +3037,29 @@ TLB::finalizePhysical(const RequestPtr &req,
 void
 TLB::serialize(CheckpointOut &cp) const
 {
-    // Only store the entries in use.
-    printf("serialize\n");
-    uint32_t _size = size - freeList.size();
+    // The shared L2 uses separate banks; only the L1 trie is serialized.
+    uint32_t _size = is_L1tlb ? size - freeList.size() : 0;
     SERIALIZE_SCALAR(_size);
     SERIALIZE_SCALAR(lruSeq);
 
     uint32_t _count = 0;
-    for (uint32_t x = 0; x < size; x++) {
-        if (tlb[x].trieHandle != nullptr)
-            tlb[x].serializeSection(cp, csprintf("Entry%d", _count++));
+    if (is_L1tlb) {
+        for (uint32_t x = 0; x < size; x++) {
+            if (tlb[x].trieHandle != nullptr)
+                tlb[x].serializeSection(cp, csprintf("Entry%d", _count++));
+        }
     }
 }
 
 void
 TLB::unserialize(CheckpointIn &cp)
 {
-    // Do not allow to restore with a smaller tlb.
-    printf("unserialize\n");
+    // Validate against the destination pool, not the configured tag count.
     uint32_t _size;
     UNSERIALIZE_SCALAR(_size);
-    if (_size > size) {
-        fatal("TLB size less than the one in checkpoint!");
+    if (_size > freeList.size()) {
+        fatal("Checkpoint has %u L1 TLB entries but %s has %zu free slots",
+              _size, name(), freeList.size());
     }
 
     UNSERIALIZE_SCALAR(lruSeq);
