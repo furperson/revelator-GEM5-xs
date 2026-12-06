@@ -90,6 +90,14 @@ class RiscvPagetableWalker(ClockedObject):
             "Minimum placement rate (percent) for a Revelator tier")
     revelator_window_size = Param.Unsigned(64,
             "Minimum allocation samples for tier filtering")
+    revelator_filter_mode = Param.String("fixed-budget",
+            "Revelator filter: fixed-budget, dynamic, or accuracy-only")
+    revelator_predict_data = Param.Bool(True,
+            "Enable data candidate issuance")
+    revelator_accuracy_min_matches = Param.Unsigned(64,
+            "Matches per 256 completions required in accuracy-only mode")
+    revelator_bandwidth_monitor = Param.RevelatorBandwidthMonitor(NULL,
+            "Shared RAM-boundary bandwidth monitor for dynamic mode")
     revelator_journal_size = Param.Unsigned(64,
             "Maximum outstanding Revelator speculation journal entries")
 

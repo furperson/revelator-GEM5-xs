@@ -91,6 +91,26 @@ class MSHRQueue : public Queue<MSHR>
               int demand_reserve, std::string cache_name);
 
     /**
+     * Prefer a ready ordinary demand/PTW MSHR over a ready Revelator
+     * speculative MSHR.  Ready times still order entries within each class;
+     * same-line conflicts and mandatory writebacks are resolved by the
+     * caller before this selection.
+     */
+    MSHR *getNext() const
+    {
+        if (readyList.empty() ||
+            readyList.front()->readyTime > curTick())
+            return nullptr;
+        for (auto *entry : readyList) {
+            if (entry->readyTime > curTick())
+                break;
+            if (!entry->isRevelator())
+                return entry;
+        }
+        return readyList.front();
+    }
+
+    /**
      * Allocates a new MSHR for the request and size. This places the request
      * as the first target in the MSHR.
      *

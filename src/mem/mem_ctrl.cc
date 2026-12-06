@@ -475,6 +475,7 @@ MemCtrl::recvTimingReq(PacketPtr pkt)
         }
     }
 
+    revelatorAcceptedBytesCount += size;
     return true;
 }
 

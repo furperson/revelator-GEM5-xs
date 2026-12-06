@@ -466,6 +466,10 @@ def configure_revelator_walker(cpu, args):
     walker.revelator_trigger = args.revelator_trigger
     walker.revelator_hash_latency = args.revelator_hash_latency
     walker.revelator_issue_width = args.revelator_issue_width
+    walker.revelator_filter_mode = args.revelator_filter_mode
+    walker.revelator_predict_data = args.revelator_predict_data
+    walker.revelator_accuracy_min_matches = \
+        args.revelator_accuracy_min_matches
 
 
 def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
@@ -712,6 +716,22 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
         CacheConfig.config_cache(args, test_sys)
 
         MemConfig.config_mem(args, test_sys)
+
+        if (getattr(args, "enable_revelator", False) and
+                args.revelator_filter_mode == "dynamic"):
+            if not hasattr(test_sys, "mem_ctrls"):
+                fatal("dynamic Revelator requires memory controllers")
+            test_sys.revelator_bandwidth = RevelatorBandwidthMonitor(
+                clk_domain=test_sys.cpu_clk_domain,
+                mem_ctrls=test_sys.mem_ctrls,
+                period=args.revelator_bw_period,
+                capacity=args.revelator_bw_capacity,
+                low_percent=args.revelator_bw_low,
+                high_percent=args.revelator_bw_high,
+                max_degree=args.revelator_tiers)
+            for cpu in test_sys.cpu:
+                cpu.mmu.dtb.walker.revelator_bandwidth_monitor = \
+                    test_sys.revelator_bandwidth
 
         # Align trace address mapping window to physical memory size (classic cache path)
         if hasattr(args, 'enable_trace_mode') and args.enable_trace_mode:
@@ -995,6 +1015,25 @@ def xiangshan_system_init(*, smt=False, enable_revelator_option=False):
                             help="Revelator hash latency in CPU cycles")
         parser.add_argument("--revelator-issue-width", type=int, default=1,
                             help="Maximum Revelator candidates per CPU cycle")
+        parser.add_argument("--revelator-filter-mode",
+                            choices=("fixed-budget", "dynamic",
+                                     "accuracy-only"),
+                            default="fixed-budget",
+                            help="Revelator data-filter mode")
+        parser.add_argument("--revelator-pte-only", action="store_false",
+                            dest="revelator_predict_data", default=True,
+                            help="Issue only final-PTE candidates")
+        parser.add_argument("--revelator-accuracy-min-matches", type=int,
+                            default=64,
+                            help="Matches per 256 completions in accuracy-only")
+        parser.add_argument("--revelator-bw-period", type=int, default=256,
+                            help="Bandwidth monitor period in CPU cycles")
+        parser.add_argument("--revelator-bw-capacity", type=int, default=8,
+                            help="Reference accepted bytes per CPU cycle")
+        parser.add_argument("--revelator-bw-low", type=int, default=40,
+                            help="Lower utilization threshold in percent")
+        parser.add_argument("--revelator-bw-high", type=int, default=75,
+                            help="Upper utilization threshold in percent")
     parser.set_defaults(enable_revelator=False)
     parser.add_argument(
         "--enable-value-prediction",

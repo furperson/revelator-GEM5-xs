@@ -25,6 +25,8 @@
 
 #include "arch/riscv/revelator.hh"
 
+#include <algorithm>
+
 #include "arch/riscv/regs/misc.hh"
 
 namespace gem5
@@ -199,6 +201,237 @@ RevelatorContext::candidates(Addr va, bool table, Addr ramBase,
                                   ramBase, ramEnd, lineSize);
     }
     return result;
+}
+
+void
+RevelatorPlacementWindow::reset()
+{
+    *this = {};
+}
+
+void
+RevelatorPlacementWindow::bind(const RevelatorContext &context)
+{
+    bound = true;
+    mmId = context.mmId;
+    generation = context.generation;
+    satp = context.satp;
+    base = context.dataCounters;
+    latest = context.dataCounters;
+    estimateValid = false;
+    mask = {};
+}
+
+RevelatorPlacementWindow::Decision
+RevelatorPlacementWindow::observe(const RevelatorContext &context,
+                                  uint64_t windowSize,
+                                  unsigned thresholdPercent)
+{
+    Decision out;
+    if (!context.valid) {
+        reset();
+        return out;
+    }
+
+    if (!bound || context.mmId != mmId ||
+        context.generation != generation || context.satp != satp) {
+        bind(context);
+        return out;
+    }
+
+    const auto &now = context.dataCounters;
+    for (unsigned i = 0; i < now.size(); ++i) {
+        if (now[i] < latest[i]) {
+            // A reset or a new writer must not create a negative window.
+            bind(context);
+            out.regressed = true;
+            return out;
+        }
+    }
+
+    if (now == latest) {
+        out.estimateValid = estimateValid;
+        out.mask = mask;
+        return out;
+    }
+
+    latest = now;
+    const uint64_t width = windowSize ? windowSize : 1;
+    using Wide = unsigned __int128;
+    Wide total = 0;
+    for (unsigned i = 0; i < out.delta.size(); ++i) {
+        out.delta[i] = latest[i] - base[i];
+        total += out.delta[i];
+    }
+    out.samples = total > static_cast<Wide>(UINT64_MAX) ?
+        UINT64_MAX : static_cast<uint64_t>(total);
+
+    if (total == 0) {
+        out.empty = true;
+        out.estimateValid = estimateValid;
+        out.mask = mask;
+        return out;
+    }
+
+    if (total < width) {
+        // Keep the last closed estimate; before the first closure the caller
+        // applies the conservative single-tier start policy.
+        out.estimateValid = estimateValid;
+        out.mask = mask;
+        return out;
+    }
+
+    // Strictly above the threshold.  Extended arithmetic prevents overflow
+    // for counters near UINT64_MAX.
+    for (unsigned i = 0; i < mask.size(); ++i) {
+        mask[i] = Wide(out.delta[i + 1]) * 100 >
+                  Wide(thresholdPercent) * total;
+    }
+    estimateValid = true;
+    out.estimateValid = true;
+    out.mask = mask;
+    out.windowClosed = true;
+    base = latest;
+    return out;
+}
+
+void
+RevelatorAccuracyWindow::reset()
+{
+    *this = {};
+}
+
+void
+RevelatorAccuracyWindow::bind(const RevelatorContext &context)
+{
+    bound = true;
+    mmId = context.mmId;
+    generation = context.generation;
+    satp = context.satp;
+    completed = 0;
+    epoch = 0;
+    matches = {};
+    // The control starts with tier 1 only; all tiers are still tested.
+    mask = {true, false, false};
+}
+
+RevelatorAccuracyWindow::Decision
+RevelatorAccuracyWindow::observe(const RevelatorContext &context, Addr va,
+                                 Addr actualPa, unsigned minMatches,
+                                 unsigned tiers, Addr ramBase, Addr ramEnd,
+                                 unsigned lineSize)
+{
+    Decision out;
+    if (!context.valid) {
+        reset();
+        return out;
+    }
+
+    if (!bound || context.mmId != mmId ||
+        context.generation != generation || context.satp != satp) {
+        reset();
+        bind(context);
+    }
+
+    // Test the complete public data-tier set even when issuance is
+    // restricted to a prefix; the prefix only gates the published mask.
+    constexpr unsigned tested = 3;
+    const unsigned published = std::min(tiers, tested);
+    const Addr actualLine =
+        actualPa & ~(static_cast<Addr>(lineSize) - 1);
+    for (unsigned i = 0; i < tested; ++i) {
+        const auto candidate =
+            context.candidate(va, false, i + 1, ramBase, ramEnd, lineSize);
+        if (candidate.valid && candidate.lineAddress == actualLine)
+            ++matches[i];
+    }
+    ++completed;
+
+    out.completed = completed;
+    out.epoch = epoch;
+    out.matches = matches;
+    out.mask = mask;
+    if (completed == EpochSize) {
+        std::array<bool, 3> next{};
+        for (unsigned i = 0; i < published; ++i)
+            next[i] = matches[i] >= minMatches;
+        mask = next;
+        out.mask = mask;
+        out.epochClosed = true;
+        ++epoch;
+        completed = 0;
+        matches = {};
+    }
+    return out;
+}
+
+RevelatorSelection
+revelatorSelectData(const std::array<bool, 3> &mask, unsigned tiers,
+                    unsigned budget)
+{
+    RevelatorSelection out;
+    for (unsigned i = 0; i < std::min(tiers, 3U); ++i) {
+        if (!mask[i]) {
+            ++out.suppressedByPlacement;
+            continue;
+        }
+        ++out.maskedTiers;
+        if (out.planned >= budget) {
+            ++out.suppressedByBandwidth;
+            continue;
+        }
+        out.issue[i] = true;
+        ++out.planned;
+    }
+    return out;
+}
+
+RevelatorBandwidthDecision
+revelatorBandwidthStep(uint64_t bytes, uint64_t queueEntries,
+                       uint64_t queueCapacity, uint64_t elapsedCycles,
+                       uint64_t capacityBytesPerCycle, unsigned lowPercent,
+                       unsigned highPercent, unsigned maxDegree,
+                       unsigned budget)
+{
+    RevelatorBandwidthDecision out;
+    out.budget = std::min(budget, maxDegree);
+    if (elapsedCycles == 0 || capacityBytesPerCycle == 0)
+        return out;
+
+    using Wide = unsigned __int128;
+    const Wide byteScaled = Wide(bytes) * 100;
+    const Wide byteLimit = Wide(elapsedCycles) * capacityBytesPerCycle;
+    const Wide queueScaled = Wide(queueEntries) * 100;
+
+    out.high = byteScaled >= byteLimit * highPercent;
+    out.low = byteScaled <= byteLimit * lowPercent;
+    if (queueCapacity) {
+        out.high = out.high ||
+                   queueScaled >= Wide(queueCapacity) * highPercent;
+        out.low = out.low &&
+                  queueScaled <= Wide(queueCapacity) * lowPercent;
+    }
+
+    const double byteUtil = static_cast<double>(bytes) /
+        (static_cast<double>(elapsedCycles) *
+         static_cast<double>(capacityBytesPerCycle));
+    const double queueUtil = queueCapacity ?
+        static_cast<double>(queueEntries) /
+        static_cast<double>(queueCapacity) : 0.0;
+    out.utilization = std::min(1.0, std::max(byteUtil, queueUtil));
+
+    if (out.high) {
+        if (out.budget > 0) {
+            --out.budget;
+            out.down = true;
+        }
+    } else if (out.low) {
+        if (out.budget < maxDegree) {
+            ++out.budget;
+            out.up = true;
+        }
+    }
+    return out;
 }
 
 } // namespace RiscvISA

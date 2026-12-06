@@ -74,6 +74,7 @@
 #include "debug/RevelatorTiming.hh"
 #include "mem/packet_access.hh"
 #include "mem/request.hh"
+#include "mem/revelator_bandwidth.hh"
 #include "mem/revelator_speculation.hh"
 
 namespace gem5
@@ -134,7 +135,55 @@ Walker::WalkerStats::WalkerStats(statistics::Group *parent)
       ADD_STAT(revelatorAbortedBeforeIssue, statistics::units::Count::get(),
                "Reserved candidates discarded before walker port issue"),
       ADD_STAT(revelatorLeafAlreadyRequested, statistics::units::Count::get(),
-               "Final PTE candidates skipped after the authoritative read")
+               "Final PTE candidates skipped after the authoritative read"),
+      ADD_STAT(revelatorPlacementWindows, statistics::units::Count::get(),
+               "Closed placement windows of successful data allocations"),
+      ADD_STAT(revelatorPlacementEmpty, statistics::units::Count::get(),
+               "Observations with no new successful data allocations"),
+      ADD_STAT(revelatorPlacementPartial, statistics::units::Count::get(),
+               "Observations below the configured placement window"),
+      ADD_STAT(revelatorPlacementSamples, statistics::units::Count::get(),
+               "Successful data allocations in closed placement windows"),
+      ADD_STAT(revelatorPlacementTier1, statistics::units::Count::get(),
+               "Tier 1 allocations in closed placement windows"),
+      ADD_STAT(revelatorPlacementTier2, statistics::units::Count::get(),
+               "Tier 2 allocations in closed placement windows"),
+      ADD_STAT(revelatorPlacementTier3, statistics::units::Count::get(),
+               "Tier 3 allocations in closed placement windows"),
+      ADD_STAT(revelatorPlacementRegressions, statistics::units::Count::get(),
+               "Placement counter regressions or rebinds"),
+      ADD_STAT(revelatorDecisions, statistics::units::Count::get(),
+               "Revelator data-filter decisions at eligible misses"),
+      ADD_STAT(revelatorDecisionMaskedTiers, statistics::units::Count::get(),
+               "Tiers selected by the placement/accuracy mask"),
+      ADD_STAT(revelatorDecisionBudget, statistics::units::Count::get(),
+               "Bandwidth budget observed at Revelator decisions"),
+      ADD_STAT(revelatorDecisionPlannedData, statistics::units::Count::get(),
+               "Data candidates planned before journal and safety limits"),
+      ADD_STAT(revelatorDataSuppressedByPlacement,
+               statistics::units::Count::get(),
+               "Configured data tiers rejected by the placement mask"),
+      ADD_STAT(revelatorDataSuppressedByBandwidth,
+               statistics::units::Count::get(),
+               "Masked data tiers beyond the bandwidth budget"),
+      ADD_STAT(revelatorAccuracyCompletions, statistics::units::Count::get(),
+               "Authoritative data walks sampled by accuracy-only"),
+      ADD_STAT(revelatorAccuracyEpochs, statistics::units::Count::get(),
+               "Completed 256-walk accuracy epochs"),
+      ADD_STAT(revelatorAccuracyTested1, statistics::units::Count::get(),
+               "Tier 1 candidates tested by accuracy-only"),
+      ADD_STAT(revelatorAccuracyTested2, statistics::units::Count::get(),
+               "Tier 2 candidates tested by accuracy-only"),
+      ADD_STAT(revelatorAccuracyTested3, statistics::units::Count::get(),
+               "Tier 3 candidates tested by accuracy-only"),
+      ADD_STAT(revelatorAccuracyTier1, statistics::units::Count::get(),
+               "Tier 1 line matches in closed accuracy epochs"),
+      ADD_STAT(revelatorAccuracyTier2, statistics::units::Count::get(),
+               "Tier 2 line matches in closed accuracy epochs"),
+      ADD_STAT(revelatorAccuracyTier3, statistics::units::Count::get(),
+               "Tier 3 line matches in closed accuracy epochs"),
+      ADD_STAT(revelatorAccuracyMaskedTiers, statistics::units::Count::get(),
+               "Tiers published by closed accuracy epochs")
 {
 }
 
@@ -159,6 +208,8 @@ Walker::observeRevelatorMiss(ThreadContext *tc,
         return;
 
     const Addr vpn = req->getVaddr() >> RevelatorPageShift;
+    if (revelatorActiveWalk(tc, req, mode, ctx))
+        return;
     for (const auto &walk : revelatorJournal) {
         if (walk.id && !walk.resolved && walk.tc == tc && walk.mode == mode &&
             walk.context == ctx && walk.context.status == ctx.status &&
@@ -180,16 +231,110 @@ Walker::observeRevelatorMiss(ThreadContext *tc,
         ++stats.revelatorNoContext;
         return;
     }
+    const uint64_t decisionId = ++nextRevelatorDecisionId;
+    const Addr va = req->getVaddr();
+    const unsigned tiers = (mode == BaseMMU::Read && revelatorPredictData) ?
+        std::min(revelatorDataTiers, 3U) : 0;
+    std::array<bool, 3> mask{};
+    std::array<bool, 3> issueMask{};
+    unsigned budget = 0;
+    unsigned maskedTiers = 0;
+    unsigned planned = 0;
+    bool estimateValid = true;
+    const char *modeName = "fixed-budget";
+
+    // The filter decision is made before journal admission: a full journal
+    // suppresses issuance but must not hide the observed placement/bandwidth
+    // decision or disturb the authoritative walk.
+    if (revelatorFilterMode == RevelatorFilterMode::FixedBudget) {
+        const double total = revelatorPlacementThreshold == 0 ? 0.0 :
+            std::accumulate(bound.dataCounters.begin(),
+                            bound.dataCounters.end(), 0.0);
+        budget = std::min(revelatorDataBudget, 3U);
+        for (unsigned seed = 1; seed <= tiers; ++seed) {
+            if (planned >= budget ||
+                (total > 0.0 && total >= revelatorWindowSize &&
+                 100.0 * bound.dataCounters[seed] <
+                    total * revelatorPlacementThreshold)) {
+                ++stats.revelatorSkips;
+                continue;
+            }
+            mask[seed - 1] = true;
+            issueMask[seed - 1] = true;
+            ++maskedTiers;
+            ++planned;
+        }
+    } else {
+        if (revelatorFilterMode == RevelatorFilterMode::Dynamic) {
+            modeName = "dynamic";
+            const auto placement = revelatorPlacement.observe(
+                bound, revelatorWindowSize, revelatorPlacementThreshold);
+            if (placement.windowClosed) {
+                ++stats.revelatorPlacementWindows;
+                stats.revelatorPlacementSamples += placement.samples;
+                stats.revelatorPlacementTier1 += placement.delta[1];
+                stats.revelatorPlacementTier2 += placement.delta[2];
+                stats.revelatorPlacementTier3 += placement.delta[3];
+            } else if (placement.empty) {
+                ++stats.revelatorPlacementEmpty;
+            } else if (placement.regressed) {
+                ++stats.revelatorPlacementRegressions;
+            } else if (!placement.estimateValid) {
+                ++stats.revelatorPlacementPartial;
+            }
+            estimateValid = placement.estimateValid;
+            if (estimateValid)
+                mask = placement.mask;
+            else
+                mask[0] = true; // conservative start: tier 1 only
+            budget = revelatorBandwidth ? revelatorBandwidth->budget() : 0;
+        } else {
+            modeName = "accuracy-only";
+            mask = revelatorAccuracy.currentMask();
+            budget = tiers; // no bandwidth adaptation in this control
+        }
+        for (unsigned i = tiers; i < mask.size(); ++i)
+            mask[i] = false;
+
+        const auto selection = revelatorSelectData(mask, tiers, budget);
+        issueMask = selection.issue;
+        maskedTiers = selection.maskedTiers;
+        planned = selection.planned;
+        stats.revelatorDataSuppressedByPlacement +=
+            selection.suppressedByPlacement;
+        stats.revelatorDataSuppressedByBandwidth +=
+            selection.suppressedByBandwidth;
+    }
+
+    ++stats.revelatorDecisions;
+    stats.revelatorDecisionMaskedTiers += maskedTiers;
+    stats.revelatorDecisionBudget += budget;
+    stats.revelatorDecisionPlannedData += planned;
+
+    if (planned == 0 && !revelatorPredictPt) {
+        DPRINTF(RevelatorTiming,
+                "decision decision=%llu id=0 mode=%s b=%u mask=%u%u%u "
+                "D=0 estimate=%u pte=0 empty=1\n", decisionId, modeName,
+                budget, mask[0], mask[1], mask[2], estimateValid);
+        return;
+    }
+
     const auto slot = std::find_if(revelatorJournal.begin(),
         revelatorJournal.end(),
         [](const RevelatorWalk &entry) { return entry.id == 0; });
     if (slot == revelatorJournal.end()) {
         ++stats.revelatorJournalOverflow;
+        DPRINTF(RevelatorTiming,
+                "decision decision=%llu id=0 mode=%s b=%u mask=%u%u%u "
+                "D=%u estimate=%u pte=%u overflow=1\n", decisionId, modeName,
+                budget, mask[0], mask[1], mask[2], planned, estimateValid,
+                revelatorPredictPt ? 1 : 0);
         return;
     }
 
     slot->id = ++nextRevelatorWalkId;
     ++revelatorActiveWalks;
+    slot->decisionId = decisionId;
     slot->generation = bound.generation;
     slot->tc = tc;
     slot->req = req;
@@ -199,8 +344,8 @@ Walker::observeRevelatorMiss(ThreadContext *tc,
     slot->missedAt = curTick();
     if (revelatorMissTime)
         slot->hashReady = clockEdge(revelatorHashLatency);
-    DPRINTF(RevelatorTiming, "miss id=%llu va=%#lx\n", slot->id, req->getVaddr());
-    const Addr va = req->getVaddr();
+    DPRINTF(RevelatorTiming, "miss id=%llu decision=%llu va=%#lx\n",
+            slot->id, decisionId, req->getVaddr());
     const auto add = [&](const RevelatorCandidate &candidate) {
         if (!candidate.valid) {
             ++stats.revelatorSkips;
@@ -215,25 +360,48 @@ Walker::observeRevelatorMiss(ThreadContext *tc,
         add(bound.candidate(va, true, 1, revelatorRamBase,
                             revelatorRamEnd, RevelatorLineSize));
     }
-    const unsigned tiers = mode == BaseMMU::Read ?
-        std::min(revelatorDataTiers, 3U) : 0;
-    const double total = revelatorPlacementThreshold == 0 ? 0.0 :
-        std::accumulate(bound.dataCounters.begin(), bound.dataCounters.end(),
-                        0.0);
-    unsigned selected = 0;
     for (unsigned seed = 1; seed <= tiers; ++seed) {
-        if (selected >= revelatorDataBudget ||
-            (total > 0.0 && total >= revelatorWindowSize &&
-             100.0 * bound.dataCounters[seed] <
-                total * revelatorPlacementThreshold)) {
-            ++stats.revelatorSkips;
-            continue;
-        }
-        ++selected;
-        add(bound.candidate(va, false, seed, revelatorRamBase,
-                            revelatorRamEnd, RevelatorLineSize));
+        if (issueMask[seed - 1])
+            add(bound.candidate(va, false, seed, revelatorRamBase,
+                                revelatorRamEnd, RevelatorLineSize));
     }
+
+    DPRINTF(RevelatorTiming,
+            "decision decision=%llu id=%llu mode=%s b=%u mask=%u%u%u "
+            "D=%u estimate=%u pte=%u\n", decisionId, slot->id, modeName,
+            budget, mask[0], mask[1], mask[2], planned, estimateValid,
+            revelatorPredictPt ? 1 : 0);
     wakeRevelator(clockEdge(Cycles(1)));
+}
+
+bool
+Walker::revelatorActiveWalk(ThreadContext *tc, const RequestPtr &req,
+                            BaseMMU::Mode mode,
+                            const TLB::TranslationContext &context) const
+{
+    for (const auto *state : currStates) {
+        if (!state || !state->timing || state->mode != mode ||
+            state->functional)
+            continue;
+        if (!(state->walkContext == context) ||
+            state->walkContext.status != context.status)
+            continue;
+        for (const auto &requestor : state->requestors) {
+            if (requestor.fromForwardPreReq || requestor.fromBackPreReq ||
+                requestor.tc != tc || !requestor.req)
+                continue;
+            if (requestor.req->get_virt() != req->get_virt() ||
+                requestor.req->get_twoStageTranslateMode() !=
+                    req->get_twoStageTranslateMode() ||
+                requestor.req->get_vsatp_0_mode() !=
+                    req->get_vsatp_0_mode() ||
+                requestor.req->getVaddr() >> RevelatorPageShift !=
+                    req->getVaddr() >> RevelatorPageShift)
+                continue;
+            return true;
+        }
+    }
+    return false;
 }
 
 Walker::RevelatorWalk *
@@ -264,7 +432,37 @@ Walker::invalidateRevelator()
         if (walk.id && !walk.resolved)
             resolveRevelator(walk, "context", false);
     }
+    revelatorPlacement.reset();
+    revelatorAccuracy.reset();
     revelatorEpoch->advance();
+}
+
+void
+Walker::revelatorPublish(const RevelatorContext &context, bool bind)
+{
+    if (!enableRevelator)
+        return;
+    if (bind) {
+        revelatorPlacement.reset();
+        revelatorAccuracy.reset();
+    }
+    // REFRESH moves only the latest endpoint.  The placement window handles
+    // duplicate, partial, empty, and regressing snapshots itself.
+    auto decision = revelatorPlacement.observe(
+        context, revelatorWindowSize, revelatorPlacementThreshold);
+    if (decision.windowClosed) {
+        ++stats.revelatorPlacementWindows;
+        stats.revelatorPlacementSamples += decision.samples;
+        stats.revelatorPlacementTier1 += decision.delta[1];
+        stats.revelatorPlacementTier2 += decision.delta[2];
+        stats.revelatorPlacementTier3 += decision.delta[3];
+    } else if (decision.empty) {
+        ++stats.revelatorPlacementEmpty;
+    } else if (decision.regressed) {
+        ++stats.revelatorPlacementRegressions;
+    } else if (!decision.estimateValid) {
+        ++stats.revelatorPlacementPartial;
+    }
 }
 
 void
@@ -395,8 +593,10 @@ Walker::issueRevelator(RevelatorWalk &walk, unsigned index)
     if (!walk.ptwStarted)
         ++stats.revelatorBeforePtw;
     stats.revelatorMissToIssueCycles += ticksToCycles(curTick() - walk.missedAt);
-    DPRINTF(RevelatorTiming, "issue id=%llu kind=%s addr=%#lx\n",
-            walk.id, table ? "pte" : "data", line);
+    DPRINTF(RevelatorTiming,
+            "issue id=%llu decision=%llu kind=%s seed=%llu addr=%#lx\n",
+            walk.id, walk.decisionId, table ? "pte" : "data",
+            record.candidate.seed, line);
 }
 
 bool
@@ -411,6 +611,84 @@ Walker::revelatorContextValid(const RevelatorWalk &walk)
     return walk.tc->readMiscRegNoEffect(MISCREG_REVELATOR_ACTIVE) &&
            walk.tc->readMiscRegNoEffect(MISCREG_REVELATOR_GENERATION) ==
                walk.generation;
+}
+
+bool
+Walker::revelatorTrainingSample(ThreadContext *tc, const RequestPtr &req,
+                                BaseMMU::Mode mode,
+                                RevelatorContext &out) const
+{
+    if (!enableRevelator ||
+        revelatorFilterMode != RevelatorFilterMode::AccuracyOnly ||
+        !tc || !req || mode != BaseMMU::Read || req->isPrefetch() ||
+        req->get_two_stage_state() ||
+        tc->readMiscRegNoEffect(MISCREG_PRV) != PrivilegeMode::PRV_U ||
+        (tc->readMiscRegNoEffect(MISCREG_MENVCFG) & (1ULL << 62)))
+        return false;
+
+    const auto context = tlb->captureTranslationContext(tc, req, mode);
+    if (context.twoStage || context.virt ||
+        context.pmode != PrivilegeMode::PRV_U ||
+        context.satp.mode != AddrXlateMode::SV48)
+        return false;
+
+    RevelatorContext bound;
+    if (!revelatorGetContext(tc, bound) ||
+        bound.satp != static_cast<RegVal>(context.satp))
+        return false;
+    out = bound;
+    return true;
+}
+
+void
+Walker::observeRevelatorAccuracy(WalkerState &state,
+                                 WalkerState::RequestorState *authority)
+{
+    if (!enableRevelator || drainState() != DrainState::Running ||
+        revelatorFilterMode != RevelatorFilterMode::AccuracyOnly ||
+        !state.revelatorTrainingEligible || !authority ||
+        state.mainFault != NoFault || !state.revelatorLeafReady ||
+        !revelatorEpoch ||
+        revelatorEpoch->value() != state.revelatorTrainingEpoch ||
+        state.entry.level != 0 || state.entry.logBytes != PageShift ||
+        authority->req->isUncacheable() ||
+        authority->req->isStrictlyOrdered())
+        return;
+
+    RevelatorContext current;
+    const auto &captured = state.revelatorTrainingContext;
+    if (!revelatorGetContext(authority->tc, current) ||
+        current.mmId != captured.mmId ||
+        current.generation != captured.generation ||
+        current.satp != captured.satp)
+        return;
+
+    const auto decision = revelatorAccuracy.observe(
+        captured, authority->req->getVaddr(), authority->req->getPaddr(),
+        revelatorAccuracyMinMatches, std::min(revelatorDataTiers, 3U),
+        revelatorRamBase, revelatorRamEnd, RevelatorLineSize);
+    ++stats.revelatorAccuracyCompletions;
+    // The control tests the full public data-tier set; the configured tier
+    // prefix only limits the published mask.
+    ++stats.revelatorAccuracyTested1;
+    ++stats.revelatorAccuracyTested2;
+    ++stats.revelatorAccuracyTested3;
+    if (!decision.epochClosed)
+        return;
+
+    ++stats.revelatorAccuracyEpochs;
+    stats.revelatorAccuracyTier1 += decision.matches[0];
+    stats.revelatorAccuracyTier2 += decision.matches[1];
+    stats.revelatorAccuracyTier3 += decision.matches[2];
+    unsigned masked = 0;
+    for (bool selected : decision.mask)
+        masked += selected ? 1 : 0;
+    stats.revelatorAccuracyMaskedTiers += masked;
+    DPRINTF(RevelatorTiming,
+            "accuracy_epoch epoch=%llu matches=%llu,%llu,%llu "
+            "mask=%u%u%u\n", decision.epoch, decision.matches[0],
+            decision.matches[1], decision.matches[2], decision.mask[0],
+            decision.mask[1], decision.mask[2]);
 }
 
 void
@@ -546,6 +824,10 @@ Walker::WalkerState::finishNativeRequestors()
         } else {
             r.fault = pageFaultOnRequestor(r, false);
         }
+    }
+    if (revelatorTrainingEligible && !revelatorTrainingCounted) {
+        revelatorTrainingCounted = true;
+        walker->observeRevelatorAccuracy(*this, authority);
     }
     std::shared_ptr<RevelatorSpeculation> token;
     Addr confirmedLine = 0;
@@ -1204,6 +1486,12 @@ Walker::WalkerState::initState(ThreadContext *_tc, const RequestPtr &_req, BaseM
         if (timing && walker->enableRevelator)
             walkContext =
                 walker->tlb->captureTranslationContext(_tc, _req, _mode);
+        if (timing && walker->revelatorTrainingSample(
+                _tc, _req, _mode, revelatorTrainingContext)) {
+            revelatorTrainingEligible = true;
+            revelatorTrainingEpoch = walker->revelatorEpoch ?
+                walker->revelatorEpoch->value() : 0;
+        }
         hgatp = _tc->readMiscReg(MISCREG_HGATP);
         isHInst = false;
         isVsatp0Mode = false;
@@ -2299,8 +2587,11 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
     Request::Flags flags = oldRead->req->getFlags();
 
     if ((doEndWalk)&&(!nextline)) {
-        if (revelator && doTLBInsert && level == 0 &&
-            (oldRead->getLE_l2tlb<uint64_t>(vaddr_choose) >> 54) == 0) {
+        const bool leafReady = doTLBInsert && level == 0 &&
+            (oldRead->getLE_l2tlb<uint64_t>(vaddr_choose) >> 54) == 0;
+        if (leafReady)
+            revelatorLeafReady = true;
+        if (revelator && leafReady) {
             revelator->leafLine = oldRead->getAddr();
             revelator->leafPte = revelator->leafLine +
                                  vaddr_choose * sizeof(PTE);

@@ -62,9 +62,17 @@ namespace gem5
 {
 
 class ThreadContext;
+class RevelatorBandwidthMonitor;
 
 namespace RiscvISA
 {
+    enum class RevelatorFilterMode
+    {
+        FixedBudget,
+        Dynamic,
+        AccuracyOnly,
+    };
+
     class Walker : public ClockedObject
     {
       protected:
@@ -117,6 +125,7 @@ namespace RiscvISA
         struct RevelatorWalk
         {
             uint64_t id = 0;
+            uint64_t decisionId = 0;
             uint64_t generation = 0;
             ThreadContext *tc = nullptr;
             RequestPtr req;
@@ -184,6 +193,13 @@ namespace RiscvISA
             };
 
             RevelatorWalk *revelator = nullptr;
+            // Accuracy-only learning is independent of journal ownership so
+            // an overflowed walk can still train the tier mask.
+            RevelatorContext revelatorTrainingContext;
+            uint64_t revelatorTrainingEpoch = 0;
+            bool revelatorTrainingEligible = false;
+            bool revelatorTrainingCounted = false;
+            bool revelatorLeafReady = false;
             void authorizeRevelatorPte(PacketPtr pkt);
             void finishRevelator(Fault fault, bool squashed);
             void finishNativeRequestors();
@@ -405,6 +421,29 @@ namespace RiscvISA
             statistics::Scalar revelatorMissToIssueCycles;
             statistics::Scalar revelatorAbortedBeforeIssue;
             statistics::Scalar revelatorLeafAlreadyRequested;
+            statistics::Scalar revelatorPlacementWindows;
+            statistics::Scalar revelatorPlacementEmpty;
+            statistics::Scalar revelatorPlacementPartial;
+            statistics::Scalar revelatorPlacementSamples;
+            statistics::Scalar revelatorPlacementTier1;
+            statistics::Scalar revelatorPlacementTier2;
+            statistics::Scalar revelatorPlacementTier3;
+            statistics::Scalar revelatorPlacementRegressions;
+            statistics::Scalar revelatorDecisions;
+            statistics::Scalar revelatorDecisionMaskedTiers;
+            statistics::Scalar revelatorDecisionBudget;
+            statistics::Scalar revelatorDecisionPlannedData;
+            statistics::Scalar revelatorDataSuppressedByPlacement;
+            statistics::Scalar revelatorDataSuppressedByBandwidth;
+            statistics::Scalar revelatorAccuracyCompletions;
+            statistics::Scalar revelatorAccuracyEpochs;
+            statistics::Scalar revelatorAccuracyTested1;
+            statistics::Scalar revelatorAccuracyTested2;
+            statistics::Scalar revelatorAccuracyTested3;
+            statistics::Scalar revelatorAccuracyTier1;
+            statistics::Scalar revelatorAccuracyTier2;
+            statistics::Scalar revelatorAccuracyTier3;
+            statistics::Scalar revelatorAccuracyMaskedTiers;
         } stats;
 
         struct WalkerSenderState : public Packet::SenderState
@@ -432,6 +471,8 @@ namespace RiscvISA
                                   const RequestPtr &req, BaseMMU::Mode mode);
         void abandonRevelatorMiss(const RequestPtr &req);
         void invalidateRevelator();
+        /** Publish a committed BIND/REFRESH counter snapshot to the filter. */
+        void revelatorPublish(const RevelatorContext &context, bool bind);
 
         // Kick off the state machine.
         Fault start(Addr ppn, ThreadContext *_tc,
@@ -504,11 +545,18 @@ namespace RiscvISA
         const unsigned revelatorDataBudget;
         const unsigned revelatorPlacementThreshold;
         const unsigned revelatorWindowSize;
+        const RevelatorFilterMode revelatorFilterMode;
+        const bool revelatorPredictData;
+        const unsigned revelatorAccuracyMinMatches;
+        RevelatorBandwidthMonitor *const revelatorBandwidth;
+        RevelatorPlacementWindow revelatorPlacement;
+        RevelatorAccuracyWindow revelatorAccuracy;
         const RequestorID revelatorRequestorId;
         const AddrRangeList revelatorRamRanges;
         const AddrRangeList revelatorRomRanges;
         std::vector<RevelatorWalk> revelatorJournal;
         uint64_t nextRevelatorWalkId = 0;
+        uint64_t nextRevelatorDecisionId = 0;
         unsigned revelatorActiveWalks = 0;
         bool demandPortBlocked = false;
         bool revelatorPortBlocked = false;
@@ -518,6 +566,9 @@ namespace RiscvISA
             [this] { serviceRevelator(); }, name() + ".revelatorIssue"};
 
         RevelatorWalk *findRevelator(const RequestPtr &req);
+        bool revelatorActiveWalk(ThreadContext *tc, const RequestPtr &req,
+                                 BaseMMU::Mode mode,
+                                 const TLB::TranslationContext &context) const;
         void startRevelatorPtw(WalkerState &state);
         void serviceRevelator();
         void wakeRevelator(Tick when);
@@ -527,6 +578,14 @@ namespace RiscvISA
         bool safeRevelatorLine(Addr line, PrivilegeMode mode) const;
 
         bool revelatorContextValid(const RevelatorWalk &walk);
+        bool revelatorTrainingSample(ThreadContext *tc, const RequestPtr &req,
+                                     BaseMMU::Mode mode,
+                                     RevelatorContext &out) const;
+        unsigned revelatorIssueMask(const RevelatorContext &context,
+                                    std::array<bool, 3> &mask,
+                                    unsigned &budget, bool &estimateValid);
+        void observeRevelatorAccuracy(WalkerState &state,
+                                      WalkerState::RequestorState *authority);
         DrainState drain() override;
         void releaseRevelator(RevelatorWalk &walk);
         void recvRevelator(PacketPtr pkt, RevelatorSenderState &sender);
@@ -594,6 +653,18 @@ namespace RiscvISA
 
         using Params = RiscvPagetableWalkerParams;
 
+        static RevelatorFilterMode
+        parseFilterMode(const std::string &mode)
+        {
+            if (mode == "fixed-budget")
+                return RevelatorFilterMode::FixedBudget;
+            if (mode == "dynamic")
+                return RevelatorFilterMode::Dynamic;
+            if (mode == "accuracy-only")
+                return RevelatorFilterMode::AccuracyOnly;
+            panic("Unknown Revelator filter mode '%s'", mode);
+        }
+
         Walker(const Params &params) :
             ClockedObject(params), port(name() + ".port", this),
             revelatorPort(name() + ".revelator_port", *this),
@@ -634,6 +705,11 @@ namespace RiscvISA
             revelatorDataBudget(params.revelator_bandwidth_budget),
             revelatorPlacementThreshold(params.revelator_placement_threshold),
             revelatorWindowSize(params.revelator_window_size),
+            revelatorFilterMode(parseFilterMode(params.revelator_filter_mode)),
+            revelatorPredictData(params.revelator_predict_data),
+            revelatorAccuracyMinMatches(
+                params.revelator_accuracy_min_matches),
+            revelatorBandwidth(params.revelator_bandwidth_monitor),
             revelatorRequestorId(enableRevelator ?
                 sys->getRequestorId(this, "revelator") : requestorId),
             revelatorRamRanges(enableRevelator ?
@@ -651,6 +727,17 @@ namespace RiscvISA
                       (!revelatorMissTime &&
                        params.revelator_trigger != "walk-start")),
                      "Invalid Revelator hash pipeline configuration");
+            panic_if(enableRevelator &&
+                     revelatorFilterMode == RevelatorFilterMode::Dynamic &&
+                     !revelatorBandwidth,
+                     "Dynamic Revelator filter requires a bandwidth monitor");
+            panic_if(enableRevelator && revelatorWindowSize == 0,
+                     "Revelator placement window must be nonzero");
+            panic_if(enableRevelator &&
+                     revelatorFilterMode == RevelatorFilterMode::AccuracyOnly &&
+                     revelatorAccuracyMinMatches >
+                         RevelatorAccuracyWindow::EpochSize,
+                     "Revelator accuracy threshold exceeds its epoch");
         }
     };
 

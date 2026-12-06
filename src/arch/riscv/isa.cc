@@ -948,12 +948,20 @@ ISA::setMiscReg(int misc_reg, RegVal val)
         }
         if (misc_reg == MISCREG_REVELATOR_CONTROL) {
             const auto command = static_cast<RevelatorCommand>(val);
+            auto *walker = static_cast<MMU *>(tc->getMMUPtr())->
+                getDataWalker();
             if (command == RevelatorCommand::Bind ||
                 command == RevelatorCommand::Disable) {
-                static_cast<MMU *>(tc->getMMUPtr())->getDataWalker()->
-                    invalidateRevelator();
+                walker->invalidateRevelator();
             }
             revelatorControlWrite(miscRegFile, command);
+            if (command == RevelatorCommand::Bind ||
+                command == RevelatorCommand::Refresh) {
+                RevelatorContext committed;
+                if (revelatorGetContext(tc, committed))
+                    walker->revelatorPublish(
+                        committed, command == RevelatorCommand::Bind);
+            }
         } else {
             miscRegFile[misc_reg] = val;
         }

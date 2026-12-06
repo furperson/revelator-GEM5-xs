@@ -97,6 +97,131 @@ struct RevelatorContext
             unsigned lineSize = RevelatorLineSize) const;
 };
 
+/**
+ * Placement window built from two coherent Linux counter snapshots.  BIND
+ * installs both endpoints and clears the estimate; REFRESH moves only the
+ * latest endpoint.  A closed window is at least `windowSize` successful
+ * data allocations, with fallback in the denominator and PTE/attempts
+ * excluded.  Counter regressions, a new mm, or a new binding reset both
+ * endpoints instead of mixing address spaces.
+ */
+class RevelatorPlacementWindow
+{
+  public:
+    struct Decision
+    {
+        bool estimateValid = false;
+        bool windowClosed = false;
+        bool empty = false;
+        bool regressed = false;
+        uint64_t samples = 0;
+        std::array<uint64_t, 4> delta{};
+        std::array<bool, 3> mask{};
+    };
+
+    void reset();
+    Decision observe(const RevelatorContext &context, uint64_t windowSize,
+                     unsigned thresholdPercent);
+
+  private:
+    bool bound = false;
+    uint64_t mmId = 0;
+    uint64_t generation = 0;
+    uint64_t satp = 0;
+    std::array<uint64_t, 4> base{};
+    std::array<uint64_t, 4> latest{};
+    bool estimateValid = false;
+    std::array<bool, 3> mask{};
+
+    void bind(const RevelatorContext &context);
+};
+
+/**
+ * Accuracy-only control window.  Each completed authoritative data walk
+ * tests all configured data tiers, including tiers that were not issued.
+ * An epoch is exactly 256 such completions; a tier survives when its line
+ * matches at least `minMatches` times.  PTE candidates never enter this
+ * window, and the window never adapts to bandwidth.
+ */
+class RevelatorAccuracyWindow
+{
+  public:
+    static constexpr uint64_t EpochSize = 256;
+
+    struct Decision
+    {
+        bool epochClosed = false;
+        uint64_t completed = 0;
+        uint64_t epoch = 0;
+        std::array<uint64_t, 3> matches{};
+        std::array<bool, 3> mask{};
+    };
+
+    void reset();
+    Decision observe(const RevelatorContext &context, Addr va, Addr actualPa,
+                     unsigned minMatches, unsigned tiers,
+                     Addr ramBase = RevelatorRamBase,
+                     Addr ramEnd = RevelatorRamEnd,
+                     unsigned lineSize = RevelatorLineSize);
+
+    const std::array<bool, 3> &currentMask() const { return mask; }
+
+  private:
+    bool bound = false;
+    uint64_t mmId = 0;
+    uint64_t generation = 0;
+    uint64_t satp = 0;
+    uint64_t completed = 0;
+    uint64_t epoch = 0;
+    std::array<uint64_t, 3> matches{};
+    // Tier 1 is the conservative start before the first closed epoch.
+    std::array<bool, 3> mask{{true, false, false}};
+
+    void bind(const RevelatorContext &context);
+};
+
+/**
+ * One step of the shared bandwidth controller.  `bytes` is accepted at the
+ * memory controllers during `elapsedCycles`; `queueEntries` is the current
+ * controller queue occupancy.  The utilization is the larger of byte rate
+ * over the configured capacity and queue occupancy, so one transaction is
+ * never counted twice.  A full period changes the budget by at most one
+ * step; the band between lowPercent and highPercent is the hysteresis zone.
+ */
+struct RevelatorBandwidthDecision
+{
+    unsigned budget = 0;
+    double utilization = 0.0;
+    bool high = false;
+    bool low = false;
+    bool up = false;
+    bool down = false;
+};
+
+RevelatorBandwidthDecision revelatorBandwidthStep(
+    uint64_t bytes, uint64_t queueEntries, uint64_t queueCapacity,
+    uint64_t elapsedCycles, uint64_t capacityBytesPerCycle,
+    unsigned lowPercent, unsigned highPercent, unsigned maxDegree,
+    unsigned budget);
+
+/** Result of the strict-mask, ascending-seed data selection. */
+struct RevelatorSelection
+{
+    std::array<bool, 3> issue{};
+    unsigned maskedTiers = 0;
+    unsigned planned = 0;
+    unsigned suppressedByPlacement = 0;
+    unsigned suppressedByBandwidth = 0;
+};
+
+/**
+ * Select at most `budget` tiers from `mask` in ascending seed order.  The
+ * selected set is not a prefix of 1..D: with mask {2,3} and budget 1 the
+ * result is tier 2 only.
+ */
+RevelatorSelection revelatorSelectData(const std::array<bool, 3> &mask,
+                                       unsigned tiers, unsigned budget);
+
 /** Linux's fixed 24-byte CityHash64WithSeed specialization. */
 uint64_t revelatorHashBase(uint64_t x, uint64_t id, uint64_t secret);
 uint64_t revelatorHashSeed(uint64_t base, uint64_t seed);
