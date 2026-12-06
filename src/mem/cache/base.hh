@@ -48,8 +48,10 @@
 
 #include <sys/types.h>
 
+#include <array>
 #include <cassert>
 #include <cstdint>
+#include <memory>
 #include <queue>
 #include <string>
 #include <unordered_set>
@@ -336,6 +338,9 @@ class BaseCache : public ClockedObject, public CacheAccessor
     class CpuSidePort : public CacheResponsePort
     {
       protected:
+        bool revelatorRetry = false;
+        bool deferRevelatorConflict(PacketPtr pkt);
+
         virtual bool recvTimingSnoopResp(PacketPtr pkt) override;
 
         virtual bool tryTiming(PacketPtr pkt) override;
@@ -352,6 +357,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
         CpuSidePort(const std::string &_name, BaseCache& _cache,
                     const std::string &_label);
+
+        void retryRevelatorConflict();
 
     };
 
@@ -525,7 +532,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     bool allocOnFill(const PacketPtr pkt) const
     {
-        return pkt->req->revelator ? cacheLevel == 2 : allocOnFill(pkt->cmd);
+        return !pkt->req->revelator && allocOnFill(pkt->cmd);
     }
 
     /**
@@ -966,8 +973,9 @@ class BaseCache : public ClockedObject, public CacheAccessor
      */
     void invalidateBlock(CacheBlk *blk);
 
-    bool hasRevelatorLine(CacheBlk *blk) const
-    { return !revelatorLines.empty() && revelatorLines.count(blk); }
+    // Invoked before tags, MSHR merging, or cache-responding fast paths.
+    bool accessRevelator(PacketPtr pkt);
+    bool snoopRevelator(PacketPtr pkt);
 
     /**
      * Create a writeback request for the given block.
@@ -1391,6 +1399,15 @@ class BaseCache : public ClockedObject, public CacheAccessor
          */
         statistics::Scalar dataContractions;
 
+        statistics::Scalar revelatorUnsentCanceled;
+        statistics::Scalar revelatorInFlightDiscarded;
+        statistics::Scalar revelatorIsolatedFilled;
+        statistics::Scalar revelatorIsolatedRemoved;
+        statistics::Scalar revelatorOrdinaryEvictions;
+        statistics::Scalar revelatorDataAccepted;
+        statistics::Scalar revelatorPteAccepted;
+        statistics::Scalar revelatorDemandBeforeFill;
+
         /** Per-command statistics */
         std::vector<std::unique_ptr<CacheCmdStats>> cmd;
     } stats;
@@ -1404,6 +1421,11 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     void init() override;
     void resetStats() override;
+    DrainState drain() override;
+    bool revelatorStateEmpty() const
+    {
+        return !revelatorSlots && !revelatorTransactions;
+    }
 
     Port &getPort(const std::string &if_name,
                   PortID idx=InvalidPortID) override;
@@ -1433,6 +1455,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
         MSHR *mshr = mshrQueue.allocate(pkt->getBlockAddr(blkSize), blkSize,
                                         pkt, time, order++,
                                         allocOnFill(pkt));
+        if (pkt->req->revelator)
+            ++revelatorTransactions;
 
         if (dcacheMainPipeEffectiveMSHRFull()) {
             setBlocked((BlockedCause)MSHRQueue_MSHRs);
@@ -1665,13 +1689,33 @@ class BaseCache : public ClockedObject, public CacheAccessor
     /** Packets forwarded as uncacheable writes and awaiting a response. */
     std::unordered_set<PacketPtr> outstandingUncacheableWrites;
 
-    // Only private L2 slots allocated exclusively for a pending prediction.
-    std::unordered_map<CacheBlk *, std::shared_ptr<RevelatorSpeculation>>
-        revelatorLines;
-    void releaseRevelatorLine(CacheBlk *blk);
-    void discardCanceledRevelatorLines();
-    EventFunctionWrapper revelatorDiscardEvent{
-        [this] { discardCanceledRevelatorLines(); }, name() + ".revelatorDiscard"};
+    // Each private L2 slot is reserved before issue and retained until the
+    // corresponding reply. Its bytes never enter the ordinary tag array.
+    struct RevelatorLine
+    {
+        Addr addr = 0;
+        bool secure = false;
+        bool invalidated = false;
+        bool pending = false;
+        bool cleanEvict = false;
+        Tick ready = 0;
+        std::shared_ptr<RevelatorSpeculation> owner;
+        std::unique_ptr<Packet> data;
+    };
+
+    std::array<RevelatorLine, 8> revelatorLines;
+    unsigned revelatorSlots = 0;
+    unsigned revelatorTransactions = 0;
+    RevelatorLine *findRevelatorLine(Addr addr, bool secure);
+    void finishRevelatorAck(PacketPtr pkt, Tick when, bool success);
+    void cancelRevelatorMSHR(MSHR *mshr);
+    void recvRevelatorResponse(PacketPtr pkt, MSHR *mshr);
+    void retireRevelatorLine(RevelatorLine &line, bool clean_evict);
+    void releaseRevelatorSlot(RevelatorLine &line);
+    void reapRevelatorLines();
+    void invalidateRevelatorFunctional(const PacketPtr pkt);
+    EventFunctionWrapper revelatorReapEvent{
+        [this] { reapRevelatorLines(); }, name() + ".revelatorReap"};
 
     const unsigned cacheLevel{0};
 

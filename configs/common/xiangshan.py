@@ -463,6 +463,9 @@ def configure_revelator_walker(cpu, args):
     walker.revelator_placement_threshold = args.revelator_placement_threshold
     walker.revelator_window_size = args.revelator_window_size
     walker.revelator_journal_size = args.revelator_journal_size
+    walker.revelator_trigger = args.revelator_trigger
+    walker.revelator_hash_latency = args.revelator_hash_latency
+    walker.revelator_issue_width = args.revelator_issue_width
 
 
 def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
@@ -986,6 +989,12 @@ def xiangshan_system_init(*, smt=False, enable_revelator_option=False):
                             help="Minimum allocation samples for tier filtering")
         parser.add_argument("--revelator-journal-size", type=int, default=64,
                             help="Maximum concurrent speculative walks")
+        parser.add_argument("--revelator-trigger", choices=("miss-time", "walk-start"),
+                            default="miss-time", help="When to start candidate hashing")
+        parser.add_argument("--revelator-hash-latency", type=int, default=2,
+                            help="Revelator hash latency in CPU cycles")
+        parser.add_argument("--revelator-issue-width", type=int, default=1,
+                            help="Maximum Revelator candidates per CPU cycle")
     parser.set_defaults(enable_revelator=False)
     parser.add_argument(
         "--enable-value-prediction",
@@ -1289,6 +1298,13 @@ def xiangshan_system_init(*, smt=False, enable_revelator_option=False):
     if '--ruby' in sys.argv:
         Ruby.define_options(parser)
     args = parser.parse_args()
+
+    if args.enable_revelator:
+        if args.revelator_hash_latency <= 0 or args.revelator_issue_width <= 0:
+            parser.error("Revelator hash latency and issue width must be positive")
+        # The sliced L2 cannot own isolated Revelator fills. The atomic
+        # checkpoint config does not instantiate caches or bind this port.
+        args.classic_l2 = True
 
     if args.enable_dip is None:
         args.enable_dip = not args.smt

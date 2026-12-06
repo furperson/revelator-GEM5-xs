@@ -38,7 +38,7 @@
 
 from m5.params import *
 from m5.proxy import *
-from m5.SimObject import SimObject
+from m5.SimObject import PyBindMethod, SimObject
 
 from m5.objects.ClockedObject import ClockedObject
 from m5.objects.Compressors import BaseCacheCompressor
@@ -76,6 +76,7 @@ class BaseCache(ClockedObject):
     abstract = True
     cxx_header = "mem/cache/base.hh"
     cxx_class = 'gem5::BaseCache'
+    cxx_exports = [PyBindMethod("revelatorStateEmpty")]
 
     size = Param.MemorySize("Capacity")
     assoc = Param.Unsigned("Associativity")

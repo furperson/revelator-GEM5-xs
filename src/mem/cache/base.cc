@@ -67,6 +67,7 @@
 #include "debug/CacheVerbose.hh"
 #include "debug/HWPrefetch.hh"
 #include "debug/MSHR.hh"
+#include "debug/RevelatorTiming.hh"
 #include "debug/TagReadFail.hh"
 #include "mem/cache/compressors/base.hh"
 #include "mem/cache/mshr.hh"
@@ -848,7 +849,7 @@ BaseCache::recvTimingReq(PacketPtr pkt)
             ppHit->notify(pkt);
 
         bool first_acc_after_pf = false;
-        if (prefetcher && blk && blk->wasPrefetched()) {
+        if (prefetcher && !pkt->req->revelator && blk && blk->wasPrefetched()) {
             DPRINTF(Cache, "Hit on prefetch for addr %#x (%s), source: %i\n", pkt->getAddr(),
                     pkt->isSecure() ? "s" : "ns", blk->getXsMetadata().prefetchSource);
             // pass the pf source from block to req, it may be used by either load inst or L(n-1) cache
@@ -869,8 +870,8 @@ BaseCache::recvTimingReq(PacketPtr pkt)
             calculateSliceBusy(pkt);
         }
 
-        if (prefetcher && pkt->req && !pkt->isEviction() &&
-            !pkt->isWriteback() &&
+        if (prefetcher && pkt->req && !pkt->req->revelator &&
+            !pkt->isEviction() && !pkt->isWriteback() &&
             !pkt->req->isUncacheable() &&
             !pkt->req->isCacheMaintenance()) {
             prefetcher->notifyCacheMissRequest(
@@ -1062,6 +1063,12 @@ BaseCache::recvTimingResp(PacketPtr pkt)
     DPRINTF(Cache, "MSHR addr: %#lx\n", mshr);
     assert(mshr);
 
+    const bool speculative = mshr->isRevelator();
+    if (speculative && cacheLevel == 2) {
+        recvRevelatorResponse(pkt, mshr);
+        return;
+    }
+
     if (mshr == noTargetMSHR) {
         // we always clear at least one target
         clearBlocked(Blocked_NoTargets);
@@ -1083,7 +1090,7 @@ BaseCache::recvTimingResp(PacketPtr pkt)
 
     PacketList writebacks;
 
-    bool is_fill = !mshr->isForward &&
+    const bool is_fill = !speculative && !mshr->isForward &&
         (pkt->isRead() || pkt->cmd == MemCmd::UpgradeResp ||
          mshr->wasWholeLineWrite);
     const bool pure_prefetch_fill =
@@ -1106,22 +1113,18 @@ BaseCache::recvTimingResp(PacketPtr pkt)
     // the response is an invalidation
     assert(doFastWriteline ? !mshr->wasWholeLineWrite || pkt->isInvalidate() : true);
 
-    CacheBlk *blk = tags->findBlock(pkt->getAddr(), pkt->isSecure());
+    CacheBlk *blk = speculative ? nullptr :
+        tags->findBlock(pkt->getAddr(), pkt->isSecure());
     o3::LSQ *dcache_refill_lsq = nullptr;
     Addr dcache_refill_addr = 0;
     bool dcache_refill_need_data_read = false;
-
-    const auto &prediction = initial_tgt->pkt->req->revelator;
-    const bool speculative_only = prediction && mshr->revelatorOnly();
 
     if (is_fill && !is_error) {
         DPRINTF(Cache, "Block for addr %#llx being updated in Cache\n",
                 pkt->getAddr());
 
         const bool allocate = (writeAllocator && mshr->wasWholeLineWrite) ?
-            writeAllocator->allocate() : prediction ?
-            mshr->revelatorAllocOnFill() : mshr->allocOnFill();
-        const bool had_block = blk != nullptr;
+            writeAllocator->allocate() : mshr->allocOnFill();
         const bool is_dcache_mainpipe_refill =
             allocate && (mshr->hasFromCPU() || mshr->hasFromPref());
         // Send allocated L1D fill/update traffic into the fake mainpipe.
@@ -1153,24 +1156,9 @@ BaseCache::recvTimingResp(PacketPtr pkt)
                 PrefetchSourceType::PF_NONE,
             &dcache_refill_need_data_read);
         assert(blk != nullptr);
-        if (speculative_only && !had_block && blk != tempBlock &&
-            prediction->state() == RevelatorSpeculation::State::Pending) {
-            assert(cacheLevel == 2 && !blk->isSet(CacheBlk::DirtyBit));
-            const bool registered = revelatorLines.emplace(blk, prediction).second;
-            assert(registered && !prediction->onResolve);
-            prediction->onResolve = [this, blk](bool correct) {
-                if (correct) {
-                    releaseRevelatorLine(blk);
-                } else if (!revelatorDiscardEvent.scheduled()) {
-                    schedule(revelatorDiscardEvent, clockEdge(Cycles(1)));
-                }
-            };
-        }
-        if (!speculative_only) {
-            if (prefetcher)
-                prefetcher->notifyCachelineRefill(pkt->getAddr(), pkt->isSecure());
-            ppFill->notify(pkt);
-        }
+        if (prefetcher)
+            prefetcher->notifyCachelineRefill(pkt->getAddr(), pkt->isSecure());
+        ppFill->notify(pkt);
     }
 
     // Don't want to promote the Locked RMW Read until
@@ -1243,6 +1231,11 @@ BaseCache::recvTimingResp(PacketPtr pkt)
             if (was_full && !dcacheMainPipeEffectiveMSHRFull()) {
                 clearBlocked(Blocked_NoMSHRs);
             }
+            if (speculative) {
+                assert(revelatorTransactions);
+                --revelatorTransactions;
+            }
+            cpuSidePort.retryRevelatorConflict();
 
             // Request the bus for a prefetch if this deallocation freed enough
             // MSHRs for a prefetch to take place
@@ -1255,10 +1248,7 @@ BaseCache::recvTimingResp(PacketPtr pkt)
 
         // if we used temp block, check to see if its valid and then clear it
         if (blk == tempBlock && tempBlock->isValid()) {
-            if (speculative_only && !tempBlock->isSet(CacheBlk::DirtyBit))
-                invalidateBlock(tempBlock);
-            else
-                evictBlock(blk, writebacks);
+            evictBlock(blk, writebacks);
         }
     }
 
@@ -1391,6 +1381,9 @@ BaseCache::recvAtomic(PacketPtr pkt)
 void
 BaseCache::functionalAccess(PacketPtr pkt, bool from_cpu_side)
 {
+    if (revelatorSlots && pkt->isWrite())
+        invalidateRevelatorFunctional(pkt);
+
     Addr blk_addr = pkt->getBlockAddr(blkSize);
     bool is_secure = pkt->isSecure();
     CacheBlk *blk = tags->findBlock(pkt->getAddr(), is_secure);
@@ -1628,11 +1621,11 @@ BaseCache::getNextQueueEntry()
                     prefetcher->streamPflate();
                 // free the request and packet
                 delete pkt;
-            } else if (writeBuffer.findMatch(pf_addr, pkt->isSecure())) {
-                DPRINTF(HWPrefetch, "Prefetch %#x has hit in the "
-                        "Write Buffer, dropped.\n", pf_addr);
-                prefetcher->pfHitInWB(pf_type);
-                if (pf_type == PrefetchSourceType::SStream)
+            } else if (writeBuffer.findMatch(pf_addr, pkt->isSecure()) ||
+                       findRevelatorLine(pf_addr, pkt->isSecure())) {
+                DPRINTF(HWPrefetch, "Dropping prefetch %#x: pending writeback "
+                        "or isolated copy.\n", pf_addr);
+                if (prefetcher && pf_type == PrefetchSourceType::SStream)
                     prefetcher->streamPflate();
                 // free the request and packet
                 delete pkt;
@@ -2083,11 +2076,6 @@ BaseCache::access(PacketPtr pkt, CacheBlk *&blk, Cycles &lat,
     // Access block in the tags
     Cycles tag_latency(0);
     blk = tags->accessBlock(pkt, tag_latency);
-    // An ordinary access is already authorized. From this point it, not
-    // the prediction, owns the block (including a later write upgrade).
-    if (blk && !pkt->req->revelator && !pkt->isEviction())
-        releaseRevelatorLine(blk);
-
     DPRINTF(Cache, "%s for %s %s, block access lat %lu\n", __func__, pkt->print(),
             blk ? "hit " + blk->print() : "miss", tag_latency);
 
@@ -2605,41 +2593,336 @@ BaseCache::allocateBlock(
     return victim;
 }
 
-void
-BaseCache::releaseRevelatorLine(CacheBlk *blk)
+BaseCache::RevelatorLine *
+BaseCache::findRevelatorLine(Addr addr, bool secure)
 {
-    if (revelatorLines.empty())
-        return;
-    auto it = revelatorLines.find(blk);
-    if (it != revelatorLines.end()) {
-        it->second->onResolve = {};
-        revelatorLines.erase(it);
+    if (revelatorSlots) {
+        for (auto &line : revelatorLines) {
+            if (line.owner && line.addr == addr && line.secure == secure)
+                return &line;
+        }
+    }
+    return nullptr;
+}
+
+void
+BaseCache::finishRevelatorAck(PacketPtr pkt, Tick when, bool success)
+{
+    pkt->makeTimingResponse();
+    // The walker receives completion, not bytes from a predicted address.
+    if (success)
+        pkt->cmd = MemCmd::UpgradeResp; // An acknowledgement with no data.
+    else
+        pkt->setBadAddress();
+    pkt->headerDelay = pkt->payloadDelay = 0;
+    cpuSidePort.schedTimingResp(pkt, when);
+}
+
+bool
+BaseCache::accessRevelator(PacketPtr pkt)
+{
+    if (cacheLevel != 2 || (!pkt->req->revelator && !revelatorSlots))
+        return false;
+
+    const auto &req = pkt->req;
+    const Addr addr = pkt->getBlockAddr(blkSize);
+    const bool secure = pkt->isSecure();
+    const Tick lookup_at = clockEdge(lookupLatency) + pkt->headerDelay;
+    if (req->revelator) {
+        if (drainState() != DrainState::Running) {
+            finishRevelatorAck(pkt, lookup_at, false);
+            return true;
+        }
+        reapRevelatorLines();
+        // Only the direct, aligned candidate may reserve an isolated slot.
+        // Prefer skipping existing/tagged/in-flight data to exposing it.
+        if (pkt->cmd != MemCmd::ReadReq || pkt->getAddr() != addr ||
+            pkt->getSize() != blkSize || req->isUncacheable() ||
+            req->isStrictlyOrdered() || req->isLocalAccess() ||
+            req->revelator->state() == RevelatorSpeculation::State::Canceled ||
+            !dcacheMainPipeCanPrefetch() ||
+            findRevelatorLine(addr, secure) || tags->findBlock(addr, secure) ||
+            mshrQueue.findMatch(addr, secure) ||
+            writeBuffer.findMatch(addr, secure)) {
+            finishRevelatorAck(pkt, lookup_at, false);
+            return true;
+        }
+
+        auto free = std::find_if(revelatorLines.begin(), revelatorLines.end(),
+            [](const auto &line) { return !line.owner; });
+        if (free == revelatorLines.end()) {
+            // Confirmed but unused lines (e.g. an L1 hit) must not pin all
+            // slots. Evict the oldest isolated line, never an ordinary tag.
+            RevelatorLine *oldest = nullptr;
+            for (auto &line : revelatorLines) {
+                if (line.data && (!oldest || line.ready < oldest->ready))
+                    oldest = &line;
+            }
+            if (oldest) {
+                retireRevelatorLine(*oldest, true);
+                reapRevelatorLines();
+                if (!oldest->owner)
+                    free = oldest;
+            }
+        }
+        if (free == revelatorLines.end()) {
+            finishRevelatorAck(pkt, lookup_at, false);
+            return true;
+        }
+        free->addr = addr;
+        free->secure = secure;
+        free->pending = true;
+        free->owner = req->revelator;
+        ++revelatorSlots;
+        pkt->headerDelay = pkt->payloadDelay = 0;
+        allocateMissBuffer(pkt, lookup_at);
+        return true;
+    }
+
+    auto *line = findRevelatorLine(addr, secure);
+    if (!line)
+        return false;
+
+    if (pkt->cmd == MemCmd::CleanEvict) {
+        // A tagged upper copy may go away while this isolated shared copy
+        // still owns the downstream residency bit.
+        pendingDelete.reset(pkt);
+        return true;
+    }
+    if (line->pending) {
+        if (pkt->isWrite() || pkt->needsWritable() || pkt->isInvalidate() ||
+            req->isCacheMaintenance())
+            line->owner->revoke();
+        return false;
+    }
+    if (!line->data)
+        return false;
+
+    const auto state = line->owner->state();
+    const bool table = line->owner->isTable();
+    const bool read = pkt->cmd == MemCmd::ReadReq ||
+        pkt->cmd == MemCmd::ReadSharedReq || pkt->cmd == MemCmd::ReadCleanReq;
+    if (read && !pkt->cacheResponding() && !req->isUncacheable() &&
+        !req->isStrictlyOrdered() && !req->isLocalAccess() && !req->isLLSC() &&
+        !req->isAtomic() && !req->isLockedRMW() && !req->isPrefetch() &&
+        req->revelatorUse == line->owner &&
+        state != RevelatorSpeculation::State::Canceled &&
+        (table ? (pkt->cmd == MemCmd::ReadReq && req->hasPaddr() &&
+                  pkt->getAddr() == req->getPaddr() &&
+                  pkt->getSize() == req->getSize()) :
+                 state == RevelatorSpeculation::State::Confirmed) &&
+        pkt->getSize() <= blkSize - pkt->getOffset(blkSize) &&
+        line->ready <= curTick() && !tags->findBlock(addr, secure) &&
+        !mshrQueue.findMatch(addr, secure) &&
+        !writeBuffer.findMatch(addr, secure)) {
+        pkt->setDataFromBlock(line->data->getConstPtr<uint8_t>(), blkSize);
+        pkt->setHasSharers();
+        pkt->makeTimingResponse();
+        pkt->headerDelay = pkt->payloadDelay = 0;
+        ++(table ? stats.revelatorPteAccepted : stats.revelatorDataAccepted);
+        DPRINTF(RevelatorTiming, "accept id=%llu kind=%s addr=%#lx\n",
+                line->owner->walkId(), table ? "pte" : "data", addr);
+        cpuSidePort.schedTimingResp(pkt,
+            lookup_at + cyclesToTicks(dataLatency));
+        // This fill served its demand; retirement just drops residency.
+        line->data.reset();
+        retireRevelatorLine(*line, true);
+        return true;
+    }
+
+    // An unrelated request follows its ordinary path. Do not keep a side
+    // copy across changes in the permissions or contents of this line.
+    retireRevelatorLine(*line, true);
+    return false;
+}
+
+void
+BaseCache::cancelRevelatorMSHR(MSHR *mshr)
+{
+    assert(cacheLevel == 2 && mshr->isRevelator() && !mshr->inService);
+    PacketPtr target = mshr->getTarget()->pkt;
+    auto *line = findRevelatorLine(mshr->blkAddr, mshr->isSecure);
+    assert(line && line->pending && line->owner == target->req->revelator);
+    ++stats.revelatorUnsentCanceled;
+    assert(revelatorTransactions);
+    --revelatorTransactions;
+    if (mshrQueue.forceDeallocateTarget(mshr))
+        clearBlocked(Blocked_NoMSHRs);
+    releaseRevelatorSlot(*line);
+    finishRevelatorAck(target, clockEdge(responseLatency), false);
+    cpuSidePort.retryRevelatorConflict();
+}
+
+void
+BaseCache::recvRevelatorResponse(PacketPtr pkt, MSHR *mshr)
+{
+    PacketPtr target = mshr->getTarget()->pkt;
+    auto *line = findRevelatorLine(mshr->blkAddr, mshr->isSecure);
+    assert(line && line->pending && line->owner == pkt->req->revelator);
+    assert(mshr->inService && !mshr->isPendingModified());
+    line->pending = false;
+    line->ready = clockEdge(fillLatency) + pkt->payloadDelay;
+    const bool usable = !line->invalidated && pkt->isRead() &&
+        !pkt->isError() && !pkt->isInvalidate() && pkt->hasData() &&
+        pkt->hasSharers() && pkt->getSize() == blkSize &&
+        line->owner->state() != RevelatorSpeculation::State::Canceled;
+    const Tick complete_at = std::max(line->ready, clockEdge(responseLatency));
+    if (usable) {
+        line->data.reset(pkt);
+        ++stats.revelatorIsolatedFilled;
+        DPRINTF(RevelatorTiming, "fill id=%llu kind=%s addr=%#lx\n",
+                line->owner->walkId(),
+                line->owner->isTable() ? "pte" : "data", line->addr);
+    } else {
+        ++stats.revelatorInFlightDiscarded;
+        retireRevelatorLine(*line, !line->invalidated);
+        // Response destruction is separate from slot/target release.
+        delete pkt;
+    }
+    assert(revelatorTransactions);
+    --revelatorTransactions;
+    if (mshrQueue.forceDeallocateTarget(mshr))
+        clearBlocked(Blocked_NoMSHRs);
+    finishRevelatorAck(target, complete_at, usable);
+    cpuSidePort.retryRevelatorConflict();
+    if (prefetcher && dcacheMainPipeCanPrefetch() && !isBlocked()) {
+        const Tick ready = nextPrefetchReadyTime();
+        if (ready != MaxTick)
+            schedMemSideSendEvent(std::max(ready, clockEdge()));
     }
 }
 
 void
-BaseCache::discardCanceledRevelatorLines()
+BaseCache::releaseRevelatorSlot(RevelatorLine &line)
 {
-    PacketList writebacks;
-    for (auto it = revelatorLines.begin(); it != revelatorLines.end();) {
-        auto *blk = it->first;
-        const auto state = it++->second->state();
-        if (state != RevelatorSpeculation::State::Canceled)
-            continue;
-        if (writeBuffer.isFull()) {
-            schedule(revelatorDiscardEvent, clockEdge(Cycles(1)));
-            break;
-        }
-        assert(blk->isValid() && !blk->isSet(CacheBlk::DirtyBit));
-        evictBlock(blk, writebacks);
-        doWritebacks(writebacks, clockEdge(forwardLatency));
+    assert(line.owner && revelatorSlots);
+    line = {};
+    if (--revelatorSlots == 0 && drainState() == DrainState::Draining)
+        signalDrainDone();
+}
+
+void
+BaseCache::retireRevelatorLine(RevelatorLine &line, bool clean_evict)
+{
+    assert(line.owner && !line.pending);
+    if (line.data) {
+        ++stats.revelatorIsolatedRemoved;
+        line.data.reset();
+    }
+    if (clean_evict) {
+        // A coherent read registered this L2 in the lower snoop filter.
+        // Use normal CleanEvict machinery, preserving holders above us.
+        line.cleanEvict = true;
+        if (!revelatorReapEvent.scheduled())
+            schedule(revelatorReapEvent, clockEdge(Cycles(1)));
+    } else {
+        releaseRevelatorSlot(line);
     }
 }
+
+void
+BaseCache::reapRevelatorLines()
+{
+    if (!revelatorSlots)
+        return;
+    for (auto &line : revelatorLines) {
+        if (!line.owner)
+            continue;
+        if (line.owner->state() == RevelatorSpeculation::State::Canceled) {
+            if (line.pending) {
+                auto *mshr = mshrQueue.findMatch(line.addr, line.secure);
+                assert(mshr && mshr->isRevelator());
+                if (!mshr->inService)
+                    cancelRevelatorMSHR(mshr);
+                continue;
+            }
+            if (line.data)
+                retireRevelatorLine(line, true);
+        }
+        if (!line.cleanEvict)
+            continue;
+        if (tags->findBlock(line.addr, line.secure)) {
+            // An ordinary fill now accounts for the same coherence holder.
+            releaseRevelatorSlot(line);
+        } else if (!writeBuffer.isFull() &&
+                   !writeBuffer.findMatch(line.addr, line.secure) &&
+                   !mshrQueue.findMatch(line.addr, line.secure)) {
+            Request::Flags flags;
+            if (line.secure)
+                flags.set(Request::SECURE);
+            auto req = std::make_shared<Request>(line.addr, blkSize, flags,
+                                                 Request::wbRequestorId);
+            PacketList evictions;
+            evictions.push_back(new Packet(req, MemCmd::CleanEvict));
+            doWritebacks(evictions, clockEdge(forwardLatency));
+            releaseRevelatorSlot(line);
+        } else if (!revelatorReapEvent.scheduled()) {
+            schedule(revelatorReapEvent, clockEdge(Cycles(1)));
+        }
+    }
+}
+
+bool
+BaseCache::snoopRevelator(PacketPtr pkt)
+{
+    auto *line = findRevelatorLine(pkt->getBlockAddr(blkSize), pkt->isSecure());
+    if (!line)
+        return false;
+    if (pkt->mustCheckAbove()) {
+        pkt->setBlockCached();
+        return true;
+    }
+    if (pkt->isInvalidate() || pkt->needsWritable() || pkt->isWrite() ||
+        pkt->req->isCacheMaintenance()) {
+        line->owner->revoke();
+        if (line->pending) {
+            line->invalidated |= pkt->isInvalidate();
+        } else {
+            // Invalidation follows the same filter protocol as a normal
+            // tag invalidation: no additional CleanEvict is sent for it.
+            retireRevelatorLine(*line, !pkt->isInvalidate());
+        }
+    } else if (pkt->isRead() && !pkt->req->isUncacheable()) {
+        pkt->setHasSharers();
+    }
+    return false;
+}
+
+void
+BaseCache::invalidateRevelatorFunctional(const PacketPtr pkt)
+{
+    const Addr first = pkt->getBlockAddr(blkSize);
+    const Addr last = (pkt->getAddr() + pkt->getSize() - 1) &
+        ~(static_cast<Addr>(blkSize) - 1);
+    for (auto &line : revelatorLines) {
+        if (line.owner && line.secure == pkt->isSecure() &&
+            first <= line.addr && line.addr <= last) {
+            line.owner->revoke();
+            if (!line.pending)
+                retireRevelatorLine(line, true);
+        }
+    }
+}
+
+DrainState
+BaseCache::drain()
+{
+    for (auto &line : revelatorLines) {
+        if (line.owner) {
+            line.owner->revoke();
+            if (!line.pending)
+                retireRevelatorLine(line, true);
+        }
+    }
+    if (revelatorSlots && !revelatorReapEvent.scheduled())
+        schedule(revelatorReapEvent, clockEdge(Cycles(1)));
+    return revelatorSlots ? DrainState::Draining : DrainState::Drained;
+}
+
 
 void
 BaseCache::invalidateBlock(CacheBlk *blk)
 {
-    releaseRevelatorLine(blk);
     static uint64_t _inval_cnt{0};
     // notify prefetcher to send some info to lower level per 128 cache invalidations
     if ((_inval_cnt++ % 128) == 127) {
@@ -2870,6 +3153,12 @@ BaseCache::sendMSHRQueuePacket(MSHR* mshr)
 
     // use request from 1st target
     PacketPtr tgt_pkt = mshr->getTarget()->pkt;
+    if (cacheLevel == 2 && mshr->isRevelator() &&
+        tgt_pkt->req->revelator->state() ==
+            RevelatorSpeculation::State::Canceled) {
+        cancelRevelatorMSHR(mshr);
+        return false;
+    }
 
     DPRINTF(Cache, "%s: MSHR %s\n", __func__, tgt_pkt->print());
 
@@ -3356,6 +3645,22 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "number of data expansions"),
     ADD_STAT(dataContractions, statistics::units::Count::get(),
              "number of data contractions"),
+    ADD_STAT(revelatorUnsentCanceled, statistics::units::Count::get(),
+             "Private L2 candidates removed before downstream issue"),
+    ADD_STAT(revelatorInFlightDiscarded, statistics::units::Count::get(),
+             "Private L2 candidate replies discarded without a fill"),
+    ADD_STAT(revelatorIsolatedFilled, statistics::units::Count::get(),
+             "Private L2 isolated lines filled"),
+    ADD_STAT(revelatorIsolatedRemoved, statistics::units::Count::get(),
+             "Private L2 isolated fills discarded without serving a demand"),
+    ADD_STAT(revelatorOrdinaryEvictions, statistics::units::Count::get(),
+             "Ordinary lines evicted by isolated fills (none by design)"),
+    ADD_STAT(revelatorDataAccepted, statistics::units::Count::get(),
+             "Authorized data demands served from the isolated buffer"),
+    ADD_STAT(revelatorPteAccepted, statistics::units::Count::get(),
+             "Authorized PTE demands served from the isolated buffer"),
+    ADD_STAT(revelatorDemandBeforeFill, statistics::units::Count::get(),
+             "Same-line demands preceding the speculative reply"),
     cmd(MemCmd::NUM_MEM_CMDS)
 {
     for (int idx = 0; idx < MemCmd::NUM_MEM_CMDS; ++idx)
@@ -3687,6 +3992,60 @@ BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
 }
 
 bool
+BaseCache::CpuSidePort::deferRevelatorConflict(PacketPtr pkt)
+{
+    const bool speculative = bool(pkt->req->revelator);
+    // Private ingress drops duplicate candidates instead of stalling. At
+    // lower caches no speculative request shares an ordinary MSHR.
+    if ((!cache.revelatorTransactions && !speculative) ||
+        (speculative && cache.cacheLevel == 2) || pkt->isExpressSnoop())
+        return false;
+
+    auto *mshr = cache.mshrQueue.findMatch(pkt->getBlockAddr(cache.blkSize),
+                                           pkt->isSecure());
+    if (!mshr || (!speculative && !mshr->isRevelator()))
+        return false;
+    if (!speculative && cache.cacheLevel == 2) {
+        if (pkt->cmd == MemCmd::CleanEvict && mshr->inService)
+            return false;
+        auto &owner = mshr->getTarget()->pkt->req->revelator;
+        if (!mshr->inService) {
+            owner->revoke();
+            cache.cancelRevelatorMSHR(mshr);
+            return false;
+        }
+        // A coherent snoop filter allows only one in-flight request per
+        // port/line. Retry the demand normally, not as a speculative hit.
+        if (owner->state() != RevelatorSpeculation::State::Canceled)
+            ++cache.stats.revelatorDemandBeforeFill;
+        if (pkt->req->revelatorUse == owner &&
+            owner->state() != RevelatorSpeculation::State::Canceled) {
+            DPRINTF(RevelatorTiming,
+                    "demand_before_fill id=%llu kind=%s addr=%#lx\n",
+                    owner->walkId(), owner->isTable() ? "pte" : "data",
+                    mshr->blkAddr);
+        }
+        owner->revoke();
+    }
+    revelatorRetry = true;
+    return true;
+}
+
+void
+BaseCache::CpuSidePort::retryRevelatorConflict()
+{
+    if (!revelatorRetry)
+        return;
+    revelatorRetry = false;
+    if (blocked) {
+        mustSendRetry = true;
+    } else if (!sendRetryEvent.scheduled()) {
+        cache.schedule(sendRetryEvent, cache.nextCycle());
+    }
+}
+
+
+bool
 BaseCache::CpuSidePort::recvTimingReq(PacketPtr pkt)
 {
     assert(pkt->isRequest());
@@ -3697,7 +4056,7 @@ BaseCache::CpuSidePort::recvTimingReq(PacketPtr pkt)
         [[maybe_unused]] bool success = cache.memSidePort.sendTimingReq(pkt);
         assert(success);
         return true;
-    } else if (tryTiming(pkt)) {
+    } else if (!deferRevelatorConflict(pkt) && tryTiming(pkt)) {
         pkt->clearMshrArbFailed();
         pkt->clearMshrAliasFailed();
         pkt->clearHitInWriteBuffer();

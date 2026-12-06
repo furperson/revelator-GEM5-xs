@@ -926,6 +926,11 @@ ISA::setMiscRegNoEffect(int misc_reg, RegVal val)
         val != miscRegFile[MISCREG_SATP]) {
         revelatorClearBinding(miscRegFile);
     }
+    if (tc && misc_reg == MISCREG_MENVCFG &&
+        ((val ^ miscRegFile[misc_reg]) & (1ULL << 62))) {
+        if (auto *walker = static_cast<MMU *>(tc->getMMUPtr())->getDataWalker())
+            walker->invalidateRevelator();
+    }
     if (misc_reg < MISCREG_REVELATOR_CONTROL) {
         DPRINTF(RiscvMisc, "Setting MiscReg %s (%d) to %#x.\n",
                 MiscRegNames[misc_reg], misc_reg, val);
@@ -942,8 +947,13 @@ ISA::setMiscReg(int misc_reg, RegVal val)
             return;
         }
         if (misc_reg == MISCREG_REVELATOR_CONTROL) {
-            revelatorControlWrite(miscRegFile,
-                                  static_cast<RevelatorCommand>(val));
+            const auto command = static_cast<RevelatorCommand>(val);
+            if (command == RevelatorCommand::Bind ||
+                command == RevelatorCommand::Disable) {
+                static_cast<MMU *>(tc->getMMUPtr())->getDataWalker()->
+                    invalidateRevelator();
+            }
+            revelatorControlWrite(miscRegFile, command);
         } else {
             miscRegFile[misc_reg] = val;
         }
@@ -1027,6 +1037,8 @@ ISA::setMiscReg(int misc_reg, RegVal val)
             {
                 // PMP registers should only be modified in M mode
                 assert(readMiscRegNoEffect(MISCREG_PRV) == PRV_M);
+                auto *mmu = static_cast<MMU *>(tc->getMMUPtr());
+                mmu->getDataWalker()->invalidateRevelator();
 
                 // Specs do not seem to mention what should be
                 // configured first, cfg or address regs!
@@ -1037,8 +1049,6 @@ ISA::setMiscReg(int misc_reg, RegVal val)
                 for (int i=0; i < sizeof(val); i++) {
 
                     uint8_t cfg_val = (val >> (8*i)) & 0xff;
-                    auto mmu = dynamic_cast<RiscvISA::MMU *>
-                                (tc->getMMUPtr());
 
                     // Form pmp_index using the index i and
                     // PMPCFG register number
@@ -1075,6 +1085,7 @@ ISA::setMiscReg(int misc_reg, RegVal val)
                 uint64_t cfg = miscRegFile[csr_num];
 
                 mmu->getPMP()->pmpUpdateAddr(pmp_index, val);
+                mmu->getDataWalker()->invalidateRevelator();
 
                 setMiscRegNoEffect(misc_reg, write_val);
             }

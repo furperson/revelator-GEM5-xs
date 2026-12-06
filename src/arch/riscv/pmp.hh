@@ -128,6 +128,10 @@ class PMP : public SimObject
                   RiscvISA::PrivilegeMode pmode, ThreadContext *tc,
                   Addr vaddr = 0);
 
+    // Side-effect-free check of all bytes using the effective privilege.
+    bool allowRevelatorRead(Addr line, unsigned size,
+                            RiscvISA::PrivilegeMode mode) const;
+
     /**
      * pmpUpdateCfg updates the pmpcfg for a pmp
      * entry and calls pmpUpdateRule to update the

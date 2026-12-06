@@ -362,28 +362,10 @@ class MSHR : public QueueEntry, public Printable
         return targets.allocOnFill;
     }
 
-    bool revelatorOnly() const
+    /** An isolated transport must never take an ordinary cache target. */
+    bool isRevelator() const
     {
-        const auto predicted = [](const TargetList &list) {
-            for (const auto &target : list) {
-                if (target.source != Target::FromSnoop &&
-                    !target.pkt->req->revelator)
-                    return false;
-            }
-            return true;
-        };
-        return predicted(targets) && predicted(deferredTargets);
-    }
-
-    bool revelatorAllocOnFill() const
-    {
-        for (const auto &target : targets) {
-            const auto &prediction = target.pkt->req->revelator;
-            if (target.allocOnFill && (!prediction ||
-                    prediction->state() != RevelatorSpeculation::State::Canceled))
-                return true;
-        }
-        return false;
+        return !targets.empty() && bool(targets.front().pkt->req->revelator);
     }
 
     /**

@@ -419,6 +419,7 @@ void
 MSHR::allocateTarget(PacketPtr pkt, Tick whenReady, Counter _order,
                      bool alloc_on_fill)
 {
+    assert(!isRevelator() && !pkt->req->revelator);
     // assume we'd never issue a prefetch when we've got an
     // outstanding miss
     assert(pkt->cmd != MemCmd::HardPFReq);

@@ -34,12 +34,16 @@ from m5.proxy import *
 from m5.objects.BaseTLB import BaseTLB
 from m5.objects.ClockedObject import ClockedObject
 
+from m5.SimObject import PyBindMethod
+
 class RiscvPagetableWalker(ClockedObject):
     type = 'RiscvPagetableWalker'
     cxx_class = 'gem5::RiscvISA::Walker'
     cxx_header = 'arch/riscv/pagetable_walker.hh'
 
     port = RequestPort("Port for the hardware table walker")
+    revelator_port = RequestPort("Separate speculative port to Classic L2")
+    cxx_exports = [PyBindMethod("revelatorStateEmpty")]
     system = Param.System(Parent.any, "system object")
     num_squash_per_cycle = Param.Unsigned(4,
             "Number of outstanding walks that can be squashed per cycle")
@@ -62,6 +66,12 @@ class RiscvPagetableWalker(ClockedObject):
             "Number of pending one-stage direct PTW misses")
     enable_revelator = Param.Bool(False,
             "Enable Revelator speculative page-table/data-line requests")
+    revelator_trigger = Param.String("miss-time",
+            "Start hashing on final DTLB miss or authoritative walk-start")
+    revelator_hash_latency = Param.Cycles(2,
+            "Cycles from hash admission to first candidate eligibility")
+    revelator_issue_width = Param.Unsigned(1,
+            "Maximum candidate issue attempts per walker per cycle")
     revelator_predict_pt = Param.Bool(True,
             "Predict the final-level PTE line alongside data lines")
     revelator_tiers = Param.Unsigned(3,

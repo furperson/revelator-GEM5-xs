@@ -146,6 +146,9 @@ class Request
     /** Optional ownership and verdict of a Revelator timing read. */
     std::shared_ptr<RevelatorSpeculation> revelator;
 
+    /** Authority for this request alone to consume an isolated line. */
+    std::shared_ptr<RevelatorSpeculation> revelatorUse;
+
     enum : FlagsType
     {
         /**
@@ -621,7 +624,8 @@ class Request
     std::unique_ptr<ScalarReadBytes> scalarReadGolden;
 
     Request(const Request& other)
-        : revelator(other.revelator), _paddr(other._paddr), _size(other._size),
+        : revelator(other.revelator), revelatorUse(other.revelatorUse),
+          _paddr(other._paddr), _size(other._size),
           _byteEnable(other._byteEnable),
           _requestorId(other._requestorId),
           _flags(other._flags),
@@ -712,6 +716,8 @@ class Request
             AtomicOpFunctorPtr amo_op=nullptr)
     {
         scalarReadGolden.reset();
+        revelator.reset();
+        revelatorUse.reset();
         _vaddr = vaddr;
         _size = size;
         _requestorId = id;

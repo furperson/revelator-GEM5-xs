@@ -78,6 +78,10 @@ class PMAChecker : public SimObject
     bool isUncacheable(const Addr &addr, const unsigned size);
     bool isUncacheable(PacketPtr pkt);
 
+    // Require the caller to prove ordinary RAM separately; this only checks
+    // for overlap with the PMA uncacheable/strict-order exclusions.
+    bool allowRevelatorRead(Addr line, unsigned size) const;
+
     void takeOverFrom(PMAChecker *old);
 };
 

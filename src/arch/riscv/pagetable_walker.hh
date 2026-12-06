@@ -85,6 +85,22 @@ namespace RiscvISA
 
         friend class WalkerPort;
         WalkerPort port;
+        class RevelatorPort : public RequestPort
+        {
+          public:
+            RevelatorPort(const std::string &name, Walker &walker)
+                : RequestPort(name), walker(walker)
+            {}
+
+          protected:
+            bool recvTimingResp(PacketPtr pkt) override;
+            void recvReqRetry() override;
+
+          private:
+            Walker &walker;
+        } revelatorPort;
+
+        class WalkerState;
 
         struct RevelatorRecord
         {
@@ -92,6 +108,7 @@ namespace RiscvISA
             std::shared_ptr<RevelatorSpeculation> token;
             bool pending = false;
             bool arrived = false;
+            bool authorized = false;
             bool lineMatch = false;
         };
 
@@ -105,6 +122,13 @@ namespace RiscvISA
             RequestPtr req;
             BaseMMU::Mode mode = BaseMMU::Read;
             TLB::TranslationContext context;
+            BaseMMU::Translation *translation = nullptr;
+            WalkerState *owner = nullptr;
+            Tick missedAt = 0;
+            Tick hashReady = MaxTick;
+            unsigned nextCandidate = 0;
+            bool ptwStarted = false;
+            bool leafRequested = false;
             std::array<RevelatorRecord, 4> records;
             unsigned count = 0;
             unsigned pending = 0;
@@ -159,8 +183,7 @@ namespace RiscvISA
             };
 
             RevelatorWalk *revelator = nullptr;
-            void beginRevelator();
-            void issueRevelator();
+            void authorizeRevelatorPte(PacketPtr pkt);
             void finishRevelator(Fault fault, bool squashed);
 
 
@@ -374,6 +397,11 @@ namespace RiscvISA
             statistics::Scalar revelatorResponseErrors;
             statistics::Scalar revelatorEarlyMatches;
             statistics::Scalar revelatorLateMatches;
+            statistics::Scalar revelatorBeforePtw;
+            statistics::Scalar revelatorMissToPtwCycles;
+            statistics::Scalar revelatorMissToIssueCycles;
+            statistics::Scalar revelatorAbortedBeforeIssue;
+            statistics::Scalar revelatorLeafAlreadyRequested;
         } stats;
 
         struct WalkerSenderState : public Packet::SenderState
@@ -395,6 +423,12 @@ namespace RiscvISA
 
       public:
         bool revelatorEnabled() const { return enableRevelator; }
+        bool revelatorStateEmpty() const { return revelatorActiveWalks == 0; }
+        void observeRevelatorMiss(ThreadContext *tc,
+                                  BaseMMU::Translation *translation,
+                                  const RequestPtr &req, BaseMMU::Mode mode);
+        void abandonRevelatorMiss(const RequestPtr &req);
+        void invalidateRevelator();
 
         // Kick off the state machine.
         Fault start(Addr ppn, ThreadContext *_tc,
@@ -455,6 +489,9 @@ namespace RiscvISA
         unsigned outstandingPtwMemReqs;
 
         const bool enableRevelator;
+        const bool revelatorMissTime;
+        const Cycles revelatorHashLatency;
+        const unsigned revelatorIssueWidth;
         const bool revelatorPredictPt;
         const Addr revelatorRamBase;
         const Addr revelatorRamEnd;
@@ -470,7 +507,21 @@ namespace RiscvISA
         std::vector<RevelatorWalk> revelatorJournal;
         uint64_t nextRevelatorWalkId = 0;
         unsigned revelatorActiveWalks = 0;
+        bool demandPortBlocked = false;
         bool revelatorPortBlocked = false;
+        std::shared_ptr<uint64_t> revelatorEpoch;
+        unsigned revelatorIssueCursor = 0;
+        EventFunctionWrapper revelatorIssueEvent{
+            [this] { serviceRevelator(); }, name() + ".revelatorIssue"};
+
+        RevelatorWalk *findRevelator(const RequestPtr &req);
+        void startRevelatorPtw(WalkerState &state);
+        void serviceRevelator();
+        void wakeRevelator(Tick when);
+        void issueRevelator(RevelatorWalk &walk, unsigned index);
+        void resolveRevelator(RevelatorWalk &walk, const char *reason,
+                              bool usable, Addr data = 0);
+        bool safeRevelatorLine(Addr line, PrivilegeMode mode) const;
 
         bool revelatorContextValid(const RevelatorWalk &walk);
         DrainState drain() override;
@@ -542,6 +593,7 @@ namespace RiscvISA
 
         Walker(const Params &params) :
             ClockedObject(params), port(name() + ".port", this),
+            revelatorPort(name() + ".revelator_port", *this),
             funcState(this, NULL, NULL, true), stats(this), tlb(NULL),
             sys(params.system),
             pma(params.pma_checker),
@@ -567,6 +619,9 @@ namespace RiscvISA
             lastPtwMemCycleTick(0),
             outstandingPtwMemReqs(0),
             enableRevelator(params.enable_revelator),
+            revelatorMissTime(params.revelator_trigger == "miss-time"),
+            revelatorHashLatency(params.revelator_hash_latency),
+            revelatorIssueWidth(params.revelator_issue_width),
             revelatorPredictPt(params.revelator_predict_pt),
             revelatorRamBase(params.revelator_ram_base),
             revelatorRamEnd(params.revelator_ram_end),
@@ -583,8 +638,16 @@ namespace RiscvISA
             revelatorRomRanges(enableRevelator ?
                 sys->getShadowRomRanges() : AddrRangeList{}),
             revelatorJournal(enableRevelator ? params.revelator_journal_size : 0),
+            revelatorEpoch(enableRevelator ? std::make_shared<uint64_t>(0)
+                                           : nullptr),
             doL2TLBHitEvent([this]{dol2TLBHit();},name())
         {
+            panic_if(enableRevelator &&
+                     (revelatorHashLatency == Cycles(0) ||
+                      revelatorIssueWidth == 0 ||
+                      (!revelatorMissTime &&
+                       params.revelator_trigger != "walk-start")),
+                     "Invalid Revelator hash pipeline configuration");
         }
     };
 

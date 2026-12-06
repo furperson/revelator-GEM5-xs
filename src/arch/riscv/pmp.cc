@@ -31,6 +31,7 @@
 #include "arch/generic/tlb.hh"
 #include "arch/riscv/faults.hh"
 #include "arch/riscv/isa.hh"
+#include "arch/riscv/pmp.revelator.hh"
 #include "arch/riscv/regs/misc.hh"
 #include "base/addr_range.hh"
 #include "base/types.hh"
@@ -50,6 +51,18 @@ PMP::PMP(const Params &params) :
     numRules(0)
 {
     pmpTable.resize(pmpEntries);
+}
+
+bool
+PMP::allowRevelatorRead(Addr line, unsigned size,
+                       RiscvISA::PrivilegeMode mode) const
+{
+    if (mode != RiscvISA::PRV_U && mode != RiscvISA::PRV_S &&
+        mode != RiscvISA::PRV_M) {
+        return false;
+    }
+    return RiscvISA::detail::allowRevelatorPmpRead(
+        pmpTable, line, size, mode == RiscvISA::PRV_M);
 }
 
 Fault

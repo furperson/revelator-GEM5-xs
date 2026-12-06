@@ -92,6 +92,9 @@ def config_classic_l2(options, system, l2_cache_class):
         # system.tol2bus_list.append(L2XBar(clk_domain = system.cpu_clk_domain, width=256))
         system.l2_caches[i].cpu_side = system.tol2bus_list[i].mem_side_ports
         system.tol2bus_list[i].snoop_filter.max_capacity = "16MB"
+        if getattr(options, "enable_revelator", False):
+            walker = system.cpu[i].mmu.dtb.walker
+            walker.revelator_port = system.tol2bus_list[i].cpu_side_ports
         if isinstance(system.l2_caches[i].replacement_policy, DRRIPRP):
             system.l2_caches[i].replacement_policy.num_slices = 1
             system.l2_caches[i].replacement_policy.num_sets_per_slice = \
@@ -348,9 +351,18 @@ def config_cache(options, system):
                 dcache = dcache_mon
 
             # When connecting the caches, the clock is also inherited
-            # from the CPU in question
-            system.cpu[i].addPrivateSplitL1Caches(icache, dcache,
-                                                  iwalkcache, dwalkcache)
+            # from the CPU in question.
+            cpu = system.cpu[i]
+            if getattr(options, "enable_revelator", False):
+                cpu.addPrivateSplitL1Caches(icache, dcache)
+                # Keep the instruction walker cache. The data walker must
+                # carry its authorization straight to the private L2.
+                cpu.itb_walker_cache = iwalkcache
+                cpu.mmu.itb.walker.port = iwalkcache.cpu_side
+                cpu._cached_ports.remove("mmu.itb.walker.port")
+                cpu._cached_ports.append("itb_walker_cache.mem_side")
+            else:
+                cpu.addPrivateSplitL1Caches(icache, dcache, iwalkcache, dwalkcache)
 
             if options.memchecker:
                 # The mem_side ports of the caches haven't been connected yet.

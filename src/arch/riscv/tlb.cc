@@ -1028,6 +1028,8 @@ TLB::demapPage(Addr vpn, uint64_t asid)
         panic("l2tlb is fault\n");
 
     l2tlb->advanceTranslationGen();
+    if (is_dtlb && walker)
+        walker->invalidateRevelator();
 
     auto vaddrMatches = [vpn](const TlbEntry &entry) {
         if (entry.isCompressed && entry.translateMode == direct) {
@@ -1191,6 +1193,8 @@ void
 TLB::flushAll()
 {
     size_t i;
+    if (is_dtlb && walker)
+        walker->invalidateRevelator();
     if (is_L1tlb)
         sharedL2()->advanceTranslationGen();
     if (isStage2 || isTheSharedL2)
@@ -1927,6 +1931,8 @@ TLB::L2TLBSendRequest(Fault fault, TlbEntry *e_l2tlb, const RequestPtr &req,
             return std::make_pair(true, fault);
         }
     } else {
+        if (!from_miss_queue && fault == NoFault)
+            walker->observeRevelatorMiss(tc, translation, req, mode);
         if (translation != nullptr && !from_miss_queue && !is_prefetch &&
             walker->hasPendingPtwMiss()) {
             walker->enqueuePtwMiss(tc, translation, req, mode, false);
@@ -1961,6 +1967,7 @@ TLB::retryTimingPtwMiss(ThreadContext *tc,
     req->setPte(0);
     Fault fault = translate(req, tc, translation, mode, delayed, from_miss_queue);
     if (!delayed || fault != NoFault) {
+        walker->abandonRevelatorMiss(req);
         translation->finish(fault, req, tc, mode);
         return true;
     }
@@ -2603,6 +2610,8 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
             if (traceFlag)
                 DPRINTF(TLBtrace, "tlb miss vaddr %#x pc %#x\n", vaddr_trace, req->getPC());
             int walk_level = satp.mode == AddrXlateMode::SV48 ? 3 : 2;
+            if (!from_miss_queue)
+                walker->observeRevelatorMiss(tc, translation, req, mode);
             if (translation != nullptr && !from_miss_queue && !is_prefetch &&
                 walker->hasPendingPtwMiss()) {
                 walker->enqueuePtwMiss(tc, translation, req, mode, false);
