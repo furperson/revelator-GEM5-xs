@@ -144,6 +144,9 @@ class DrainManager
      */
     bool isDrained() const { return _state == DrainState::Drained; }
 
+    /** Inspect scoped drain without changing any object's drain state. */
+    bool isDrainedExcept(const std::vector<Drainable *> &ignored) const;
+
     /**
      * Get the simulators global drain state
      *

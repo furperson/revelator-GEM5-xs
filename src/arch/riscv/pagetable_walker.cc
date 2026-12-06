@@ -119,6 +119,8 @@ Walker::WalkerStats::WalkerStats(statistics::Group *parent)
                "Duplicate Revelator candidate lines"),
       ADD_STAT(revelatorResponseErrors, statistics::units::Count::get(),
                "Errors returned by speculative requests"),
+      ADD_STAT(revelatorPeerSupplied, statistics::units::Count::get(),
+               "Candidate reads answered authoritatively by a peer cache"),
       ADD_STAT(revelatorEarlyMatches, statistics::units::Count::get(),
                "Matching candidate responses before demand resolution"),
       ADD_STAT(revelatorLateMatches, statistics::units::Count::get(),
@@ -159,7 +161,13 @@ Walker::observeRevelatorMiss(ThreadContext *tc,
     const Addr vpn = req->getVaddr() >> RevelatorPageShift;
     for (const auto &walk : revelatorJournal) {
         if (walk.id && !walk.resolved && walk.tc == tc && walk.mode == mode &&
-            walk.context == ctx &&
+            walk.context == ctx && walk.context.status == ctx.status &&
+            (!walk.owner || (!walk.owner->finishing &&
+                             !walk.owner->resultStale)) &&
+            walk.req->get_virt() == req->get_virt() &&
+            walk.req->get_twoStageTranslateMode() ==
+                req->get_twoStageTranslateMode() &&
+            walk.req->get_vsatp_0_mode() == req->get_vsatp_0_mode() &&
             walk.req->getVaddr() >> RevelatorPageShift == vpn) {
             return; // The live walk, not a global VPN filter, owns issuance.
         }
@@ -256,7 +264,7 @@ Walker::invalidateRevelator()
         if (walk.id && !walk.resolved)
             resolveRevelator(walk, "context", false);
     }
-    ++*revelatorEpoch;
+    revelatorEpoch->advance();
 }
 
 void
@@ -365,7 +373,7 @@ Walker::issueRevelator(RevelatorWalk &walk, unsigned index)
     auto req = std::make_shared<Request>(line, RevelatorLineSize,
                                          Request::PHYSICAL, revelatorRequestorId);
     record.token = std::make_shared<RevelatorSpeculation>(
-        revelatorEpoch, *revelatorEpoch, walk.id, table);
+        revelatorEpoch, revelatorEpoch->value(), walk.id, table);
     req->revelator = record.token;
     auto *pkt = new Packet(req, MemCmd::ReadReq);
     pkt->allocate();
@@ -409,6 +417,7 @@ void
 Walker::releaseRevelator(RevelatorWalk &walk)
 {
     assert(walk.resolved && walk.pending == 0);
+    DPRINTF(RevelatorTiming, "release id=%llu\n", walk.id);
     walk = RevelatorWalk{};
     assert(revelatorActiveWalks);
     --revelatorActiveWalks;
@@ -424,7 +433,7 @@ Walker::drain()
             resolveRevelator(walk, "drain", false);
     }
     if (enableRevelator)
-        ++*revelatorEpoch;
+        revelatorEpoch->advance();
     if (enableRevelator)
         DPRINTF(RevelatorTiming, "drain outstanding=%u\n", revelatorActiveWalks);
     return revelatorActiveWalks ? DrainState::Draining : DrainState::Drained;
@@ -438,12 +447,27 @@ Walker::recvRevelator(PacketPtr pkt, RevelatorSenderState &sender)
     assert(walk.id && walk.pending && record.pending);
     record.pending = false;
     --walk.pending;
+    DPRINTF(RevelatorTiming,
+            "ack id=%llu kind=%s addr=%#lx pending=%u cmd=%s err=%u\n", walk.id,
+            record.candidate.table ? "pte" : "data",
+            record.candidate.lineAddress, walk.pending, pkt->cmd.toString(),
+            pkt->isError());
     if (pkt->isError()) {
         ++stats.revelatorResponseErrors;
     } else if (pkt->cmd == MemCmd::UpgradeResp) {
         record.arrived = true;
         if (walk.resolved && record.lineMatch)
             ++stats.revelatorLateMatches;
+    } else if (pkt->cmd == MemCmd::ReadResp) {
+        // The XBar served the read from a peer cache that holds the line
+        // dirty. The bytes are authoritative, but they never entered the
+        // private L2 isolated slot, so this candidate cannot authorize reuse.
+        ++stats.revelatorPeerSupplied;
+        if (record.token)
+            record.token->revoke();
+        DPRINTF(RevelatorTiming, "peer id=%llu kind=%s addr=%#lx\n", walk.id,
+                record.candidate.table ? "pte" : "data",
+                record.candidate.lineAddress);
     }
     delete pkt;
     if (walk.resolved && walk.pending == 0) {
@@ -496,21 +520,98 @@ Walker::WalkerState::finishRevelator(Fault fault, bool squashed)
         !mainReq->isUncacheable() && !mainReq->isStrictlyOrdered() &&
         walker->revelatorContextValid(*revelator);
     walker->resolveRevelator(*revelator, valid ? "success" :
-        (squashed ? "squash" : fault != NoFault ? "fault" : "context"),
+        (squashed ? "squash" : fault != NoFault ? "fault" :
+         entry.level != 0 || entry.logBytes != PageShift ? "upper_leaf" :
+         "context"),
         valid, valid ? mainReq->getPaddr() : 0);
+}
+
+void
+Walker::WalkerState::finishNativeRequestors()
+{
+    const uint64_t id = revelator ? revelator->id : 0;
+    RequestorState *authority = nullptr;
+    for (auto &r : requestors) {
+        if (r.fromForwardPreReq || r.fromBackPreReq)
+            continue;
+        r.fault = mainFault;
+        if (mainFault == NoFault) {
+            Addr va = VADDR_SEXT(satp.mode, r.req->getVaddr());
+            r.req->setPaddr(
+                walker->tlb->translateWithTLB(va, satp.asid, mode, direct));
+            walker->pma->check(r.req);
+            r.fault = walker->pmp->pmpCheck(r.req, mode, pmode, r.tc);
+            if (!r.translation->squashed() && r.fault == NoFault && !authority)
+                authority = &r;
+        } else {
+            r.fault = pageFaultOnRequestor(r, false);
+        }
+    }
+    std::shared_ptr<RevelatorSpeculation> token;
+    Addr confirmedLine = 0;
+    if (revelator && (mainFault != NoFault || !authority))
+        ++walker->stats.revelatorFaults;
+    if (revelator) {
+        const bool usable = authority && entry.level == 0 &&
+            entry.logBytes == PageShift && revelator->leafPte &&
+            !authority->req->isUncacheable() &&
+            !authority->req->isStrictlyOrdered() &&
+            walker->revelatorContextValid(*revelator);
+        if (usable) {
+            confirmedLine = authority->req->getPaddr() &
+                ~(static_cast<Addr>(RevelatorLineSize) - 1);
+            // Keep the token across journal release, not the journal address.
+            for (unsigned i = 0; i < revelator->count; ++i) {
+                const auto &record = revelator->records[i];
+                if (!record.candidate.table && record.token &&
+                    record.candidate.lineAddress == confirmedLine)
+                    token = record.token;
+            }
+        }
+        walker->resolveRevelator(*revelator, usable ? "success" :
+            mainFault != NoFault || (!authority && !allRequestorSquashed()) ?
+                "fault" : allRequestorSquashed() ? "squash" :
+            entry.level != 0 || entry.logBytes != PageShift ? "upper_leaf" :
+                "context", usable, usable ? authority->req->getPaddr() : 0);
+    }
+    for (auto &r : requestors) {
+        if (r.fromForwardPreReq || r.fromBackPreReq)
+            continue;
+        if (token && token->state() == RevelatorSpeculation::State::Confirmed &&
+            r.fault == NoFault && !r.translation->squashed() &&
+            !r.req->isUncacheable() && !r.req->isStrictlyOrdered() &&
+            (r.req->getPaddr() &
+                ~(static_cast<Addr>(RevelatorLineSize) - 1)) == confirmedLine)
+            r.req->revelatorUse = token;
+        if (id) {
+            DPRINTF(RevelatorTiming,
+                    "requestor_done id=%llu va=%#lx paddr=%#lx final=%s "
+                    "reuse=%u main=%u\n", id, r.req->getVaddr(),
+                    r.req->hasPaddr() ? r.req->getPaddr() : 0,
+                    r.translation->squashed() ? "squash" :
+                    r.fault != NoFault ?
+                        (mainFault == NoFault ? "pmp" : "walk_fault") : "ok",
+                    bool(r.req->revelatorUse), r.req == mainReq);
+        }
+        r.translation->finish(r.fault, r.req, r.tc, mode);
+    }
 }
 
 void
 Walker::resolveRevelator(RevelatorWalk &walk, const char *reason,
                          bool usable, Addr data)
 {
+    const bool owned = walk.owner != nullptr;
     if (walk.owner)
         walk.owner->revelator = nullptr;
     walk.owner = nullptr;
     walk.translation = nullptr;
     walk.resolved = true;
     stats.revelatorAbortedBeforeIssue += walk.count - walk.nextCandidate;
-    DPRINTF(RevelatorTiming, "resolve id=%llu reason=%s\n", walk.id, reason);
+    DPRINTF(RevelatorTiming,
+            "resolve id=%llu reason=%s queued=%u owner=%u ptw=%u "
+            "pending=%u va=%#lx\n", walk.id, reason, walk.queued, owned,
+            walk.ptwStarted, walk.pending, walk.req->getVaddr());
     for (unsigned i = 0; i < walk.count; ++i) {
         auto &record = walk.records[i];
         if (!record.token)
@@ -530,9 +631,6 @@ Walker::resolveRevelator(RevelatorWalk &walk, const char *reason,
             ++stats.revelatorEarlyMatches;
         if (record.lineMatch && (record.arrived || record.pending)) {
             record.token->resolve(true);
-            if (!table && record.token->state() ==
-                          RevelatorSpeculation::State::Confirmed)
-                walk.req->revelatorUse = record.token;
         } else {
             if (record.arrived)
                 ++stats.revelatorInvalidations;
@@ -705,6 +803,11 @@ Walker::enqueuePtwMiss(ThreadContext *tc, BaseMMU::Translation *translation,
 {
     if (!enablePtwLevelLimit)
         return false;
+    if (auto *walk = findRevelator(req)) {
+        walk->queued = true;
+        DPRINTF(RevelatorTiming, "queue id=%llu va=%#lx\n",
+                walk->id, req->getVaddr());
+    }
 
     MissQueueEntry entry;
     entry.tc = tc;
@@ -1206,6 +1309,10 @@ Walker::WalkerState::tryCoalesce(ThreadContext *_tc, BaseMMU::Translation *trans
                     req->getPC(), mainReq->getVaddr(), mainReq->getPC());
             // add to list of requestors
             requestors.emplace_back(_tc, req, translation);
+            if (revelator) {
+                DPRINTF(RevelatorTiming, "coalesce id=%llu va=%#lx\n",
+                        revelator->id, req->getVaddr());
+            }
             requestors.back().fromForwardPreReq = from_forward_pre_req;
             requestors.back().fromBackPreReq = from_back_pre_req;
             auto &r = requestors.back();
@@ -2048,6 +2155,11 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                         fault = pageFault(true,false);
                     }
                 } else {
+                    if (revelator) {
+                        DPRINTF(RevelatorTiming,
+                                "permission_fault id=%llu va=%#lx leaf=%d\n",
+                                revelator->id, entry.vaddr, level);
+                    }
                     DPRINTF(PageTableWalker3, "checkpremission fault\n");
                 }
 
@@ -2805,8 +2917,6 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
     inflight--;
 
     Addr l2vpn_0 = 0;
-    int squashed_num = 0;
-    int request_num = 0;
 
     if (requestors.size() == 0) {
         // if were were squashed, return true once inflight is zero and
@@ -2931,54 +3041,7 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                 (mainReq->getVaddr() >> 12) << 12,
                 (mainReq->getVaddr() >> 12) << 12);
         finishing = true;
-        for (auto &r : requestors) {
-            if ((!r.fromForwardPreReq) && (!r.fromBackPreReq)) {
-                if (mainFault == NoFault) {
-                    /*
-                     * Finish the translation. Now that we know the right entry
-                     * is in the TLB, this should work with no memory accesses.
-                     * There could be new faults unrelated to the table walk
-                     * like permissions violations, so we'll need the return
-                     * value as well.
-                     */
-                    Addr vaddr = r.req->getVaddr();
-                    vaddr = VADDR_SEXT(satp.mode, vaddr);
-
-                    if (r.translation->squashed()) {
-                        squashed_num++;
-                    }
-                    request_num++;
-                    Addr paddr = walker->tlb->translateWithTLB(vaddr, satp.asid, mode, direct);
-                    r.req->setPaddr(paddr);
-                    walker->pma->check(r.req);
-
-                    const Fault requestFault =
-                        walker->pmp->pmpCheck(r.req, mode, pmode, r.tc);
-                    if (revelator && r.req == mainReq)
-                        finishRevelator(requestFault, r.translation->squashed());
-                    // Let the CPU continue.
-                    DPRINTF(PageTableWalker,
-                            "Finished walk for %#lx (pc=%#lx) Paddr %#x\n",
-                            r.req->getVaddr(), r.req->getPC(), paddr);
-                    r.translation->finish(requestFault, r.req, r.tc, mode);
-                } else {
-                    // There was a fault during the walk. Let the CPU know.
-                    DPRINTF(PageTableWalker,
-                            "Finished fault walk for %#lx (pc=%#lx)\n",
-                            r.req->getVaddr(), r.req->getPC());
-                    // recreate the fault to ensure that the faulting address matches
-                    r.fault = pageFaultOnRequestor(r, false);
-                    if (revelator && r.req == mainReq)
-                        finishRevelator(mainFault, r.translation->squashed());
-                    r.translation->finish(r.fault, r.req, r.tc, mode);
-                }
-
-            } else {
-                DPRINTF(PageTableWalker,
-                        "the req from pre Finished walk for %#lx (pc=%#lx)\n",
-                        r.req->getVaddr(), r.req->getPC());
-            }
-        }
+        finishNativeRequestors();
         DPRINTF(PageTableWalker, "finish all walk return true\n");
         return true;
     }
@@ -2994,53 +3057,7 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
             return true;
         } else if (!finishing) {
             finishing = true;
-            for (auto &r : requestors) {
-                if (r.fromForwardPreReq != r.req->get_forward_pre_tlb()) {
-                    panic( "wrong pref vaddr %lx prevaddr %lx\n", r.req->getVaddr(),r.req->getForwardPreVaddr());
-                }
-                if (mainFault == NoFault) {
-                    /*
-                     * Finish the translation. Now that we know the right entry
-                     * is in the TLB, this should work with no memory accesses.
-                     * There could be new faults unrelated to the table walk
-                     * like permissions violations, so we'll need the return
-                     * value as well.
-                     */
-                    Addr vaddr = r.req->getVaddr();
-                    vaddr = VADDR_SEXT(satp.mode, vaddr);
-                    if (r.translation->squashed()) {
-                        squashed_num++;
-                    }
-                    request_num++;
-                    Addr paddr = walker->tlb->translateWithTLB(vaddr, satp.asid, mode, direct);
-                    r.req->setPaddr(paddr);
-                    walker->pma->check(r.req);
-
-                    const Fault requestFault =
-                        walker->pmp->pmpCheck(r.req, mode, pmode, r.tc);
-                    if (revelator && r.req == mainReq)
-                        finishRevelator(requestFault, r.translation->squashed());
-
-                    // Let the CPU continue.
-                    DPRINTF(PageTableWalker,
-
-                            "Finished walk for %#lx (pc=%#lx), requestors size: %lu, ws: %p\n",
-                            r.req->getVaddr(), r.req->getPC(), requestors.size(), this);
-
-                    r.translation->finish(requestFault, r.req, r.tc, mode);
-                } else {
-                    // There was a fault during the walk. Let the CPU know.
-                    DPRINTF(PageTableWalker,
-                            "Finished fault walk for %#lx (pc=%#lx), requestors size: %lu\n",
-                            r.req->getVaddr(), r.req->getPC(), requestors.size());
-
-                    // recreate the fault to ensure that the faulting address matches
-                    r.fault = pageFaultOnRequestor(r, false);
-                    if (revelator && r.req == mainReq)
-                        finishRevelator(mainFault, r.translation->squashed());
-                    r.translation->finish(r.fault, r.req, r.tc, mode);
-                }
-            }
+            finishNativeRequestors();
         }
     }
     return false;

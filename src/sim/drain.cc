@@ -185,6 +185,18 @@ DrainManager::allInState(DrainState state) const
     return true;
 }
 
+bool
+DrainManager::isDrainedExcept(const std::vector<Drainable *> &ignored) const
+{
+    std::lock_guard<std::mutex> lock(globalLock);
+    for (const auto *obj : _allDrainable) {
+        if (obj->drainState() != DrainState::Drained &&
+            std::find(ignored.begin(), ignored.end(), obj) == ignored.end())
+            return false;
+    }
+    return true;
+}
+
 size_t
 DrainManager::drainableCount() const
 {

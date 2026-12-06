@@ -288,6 +288,10 @@ class BaseCache : public ClockedObject, public CacheAccessor
                     const std::string &_label);
 
         bool hasSchedSendEvent() const { return _reqQueue.hasSchedSendEvent(); }
+        bool queuesEmpty() const
+        {
+            return _reqQueue.size() == 0 && _snoopRespQueue.size() == 0;
+        }
     };
 
     /**
@@ -310,6 +314,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
         void clearBlocked();
 
         bool isBlocked() const { return blocked; }
+        bool responsesEmpty() const { return queue.size() == 0; }
 
       protected:
 
@@ -1424,7 +1429,10 @@ class BaseCache : public ClockedObject, public CacheAccessor
     DrainState drain() override;
     bool revelatorStateEmpty() const
     {
-        return !revelatorSlots && !revelatorTransactions;
+        return !revelatorSlots && !revelatorTransactions &&
+            !revelatorReapEvent.scheduled() && mshrQueue.isEmpty() &&
+            writeBuffer.isEmpty() && memSidePort.queuesEmpty() &&
+            cpuSidePort.responsesEmpty() && outstandingUncacheableWrites.empty();
     }
 
     Port &getPort(const std::string &if_name,

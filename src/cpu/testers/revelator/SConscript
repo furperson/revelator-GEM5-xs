@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
+Import('*')
+SimObject('RevelatorCacheTest.py', sim_objects=['RevelatorCacheTest'])
+Source('cache_test.cc')

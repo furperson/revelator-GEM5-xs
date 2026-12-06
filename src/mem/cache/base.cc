@@ -263,6 +263,10 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
 
 BaseCache::~BaseCache()
 {
+    for (auto &line : revelatorLines) {
+        if (line.owner)
+            line.owner->unsubscribe();
+    }
     delete tempBlock;
 }
 
@@ -2621,8 +2625,16 @@ BaseCache::finishRevelatorAck(PacketPtr pkt, Tick when, bool success)
 bool
 BaseCache::accessRevelator(PacketPtr pkt)
 {
-    if (cacheLevel != 2 || (!pkt->req->revelator && !revelatorSlots))
+    if (cacheLevel != 2 || (!pkt->req->revelator && !revelatorSlots)) {
+        if (pkt->req->revelator) {
+            DPRINTF(RevelatorTiming,
+                    "bypass id=%llu kind=%s addr=%#lx level=%u\n",
+                    pkt->req->revelator->walkId(),
+                    pkt->req->revelator->isTable() ? "pte" : "data",
+                    pkt->getBlockAddr(blkSize), cacheLevel);
+        }
         return false;
+    }
 
     const auto &req = pkt->req;
     const Addr addr = pkt->getBlockAddr(blkSize);
@@ -2630,6 +2642,11 @@ BaseCache::accessRevelator(PacketPtr pkt)
     const Tick lookup_at = clockEdge(lookupLatency) + pkt->headerDelay;
     if (req->revelator) {
         if (drainState() != DrainState::Running) {
+            DPRINTF(RevelatorTiming,
+                    "notrunning id=%llu kind=%s addr=%#lx state=%d\n",
+                    req->revelator->walkId(),
+                    req->revelator->isTable() ? "pte" : "data", addr,
+                    static_cast<int>(drainState()));
             finishRevelatorAck(pkt, lookup_at, false);
             return true;
         }
@@ -2644,6 +2661,19 @@ BaseCache::accessRevelator(PacketPtr pkt)
             findRevelatorLine(addr, secure) || tags->findBlock(addr, secure) ||
             mshrQueue.findMatch(addr, secure) ||
             writeBuffer.findMatch(addr, secure)) {
+            DPRINTF(RevelatorTiming,
+                    "skip id=%llu kind=%s addr=%#lx cmd=%s size=%u "
+                    "pipe=%u existing=%u tag=%u mshr=%u wb=%u canceled=%u\n",
+                    req->revelator->walkId(),
+                    req->revelator->isTable() ? "pte" : "data", addr,
+                    pkt->cmd.toString(), pkt->getSize(),
+                    dcacheMainPipeCanPrefetch(),
+                    findRevelatorLine(addr, secure) != nullptr,
+                    tags->findBlock(addr, secure) != nullptr,
+                    mshrQueue.findMatch(addr, secure) != nullptr,
+                    writeBuffer.findMatch(addr, secure) != nullptr,
+                    req->revelator->state() ==
+                        RevelatorSpeculation::State::Canceled);
             finishRevelatorAck(pkt, lookup_at, false);
             return true;
         }
@@ -2666,6 +2696,9 @@ BaseCache::accessRevelator(PacketPtr pkt)
             }
         }
         if (free == revelatorLines.end()) {
+            DPRINTF(RevelatorTiming, "noslot id=%llu kind=%s addr=%#lx\n",
+                    req->revelator->walkId(),
+                    req->revelator->isTable() ? "pte" : "data", addr);
             finishRevelatorAck(pkt, lookup_at, false);
             return true;
         }
@@ -2673,6 +2706,11 @@ BaseCache::accessRevelator(PacketPtr pkt)
         free->secure = secure;
         free->pending = true;
         free->owner = req->revelator;
+        free->owner->subscribe(this, [](void *cache) {
+            auto *l2 = static_cast<BaseCache *>(cache);
+            if (!l2->revelatorReapEvent.scheduled())
+                l2->schedule(l2->revelatorReapEvent, l2->clockEdge(Cycles(1)));
+        });
         ++revelatorSlots;
         pkt->headerDelay = pkt->payloadDelay = 0;
         allocateMissBuffer(pkt, lookup_at);
@@ -2720,8 +2758,10 @@ BaseCache::accessRevelator(PacketPtr pkt)
         pkt->makeTimingResponse();
         pkt->headerDelay = pkt->payloadDelay = 0;
         ++(table ? stats.revelatorPteAccepted : stats.revelatorDataAccepted);
-        DPRINTF(RevelatorTiming, "accept id=%llu kind=%s addr=%#lx\n",
-                line->owner->walkId(), table ? "pte" : "data", addr);
+        DPRINTF(RevelatorTiming,
+                "accept id=%llu kind=%s addr=%#lx va=%#lx\n",
+                line->owner->walkId(), table ? "pte" : "data", addr,
+                req->hasVaddr() ? req->getVaddr() : 0);
         cpuSidePort.schedTimingResp(pkt,
             lookup_at + cyclesToTicks(dataLatency));
         // This fill served its demand; retirement just drops residency.
@@ -2743,6 +2783,9 @@ BaseCache::cancelRevelatorMSHR(MSHR *mshr)
     PacketPtr target = mshr->getTarget()->pkt;
     auto *line = findRevelatorLine(mshr->blkAddr, mshr->isSecure);
     assert(line && line->pending && line->owner == target->req->revelator);
+    DPRINTF(RevelatorTiming, "cancel_unsent id=%llu kind=%s addr=%#lx\n",
+            line->owner->walkId(),
+            line->owner->isTable() ? "pte" : "data", line->addr);
     ++stats.revelatorUnsentCanceled;
     assert(revelatorTransactions);
     --revelatorTransactions;
@@ -2774,6 +2817,9 @@ BaseCache::recvRevelatorResponse(PacketPtr pkt, MSHR *mshr)
                 line->owner->walkId(),
                 line->owner->isTable() ? "pte" : "data", line->addr);
     } else {
+        DPRINTF(RevelatorTiming, "discard id=%llu kind=%s addr=%#lx\n",
+                line->owner->walkId(),
+                line->owner->isTable() ? "pte" : "data", line->addr);
         ++stats.revelatorInFlightDiscarded;
         retireRevelatorLine(*line, !line->invalidated);
         // Response destruction is separate from slot/target release.
@@ -2796,6 +2842,10 @@ void
 BaseCache::releaseRevelatorSlot(RevelatorLine &line)
 {
     assert(line.owner && revelatorSlots);
+    DPRINTF(RevelatorTiming, "slot_release id=%llu kind=%s addr=%#lx\n",
+            line.owner->walkId(), line.owner->isTable() ? "pte" : "data",
+            line.addr);
+    line.owner->unsubscribe();
     line = {};
     if (--revelatorSlots == 0 && drainState() == DrainState::Draining)
         signalDrainDone();
@@ -2806,6 +2856,11 @@ BaseCache::retireRevelatorLine(RevelatorLine &line, bool clean_evict)
 {
     assert(line.owner && !line.pending);
     if (line.data) {
+        DPRINTF(RevelatorTiming,
+                "remove id=%llu kind=%s addr=%#lx canceled=%u\n",
+                line.owner->walkId(), line.owner->isTable() ? "pte" : "data",
+                line.addr, line.owner->state() ==
+                    RevelatorSpeculation::State::Canceled);
         ++stats.revelatorIsolatedRemoved;
         line.data.reset();
     }
@@ -2874,6 +2929,13 @@ BaseCache::snoopRevelator(PacketPtr pkt)
     }
     if (pkt->isInvalidate() || pkt->needsWritable() || pkt->isWrite() ||
         pkt->req->isCacheMaintenance()) {
+        DPRINTF(RevelatorTiming,
+                "snoop_invalidate id=%llu kind=%s addr=%#lx pending=%u "
+                "canceled=%u\n",
+                line->owner->walkId(),
+                line->owner->isTable() ? "pte" : "data", line->addr,
+                line->pending, line->owner->state() ==
+                    RevelatorSpeculation::State::Canceled);
         line->owner->revoke();
         if (line->pending) {
             line->invalidated |= pkt->isInvalidate();
@@ -3236,6 +3298,12 @@ BaseCache::sendMSHRQueuePacket(MSHR* mshr)
         bool pending_modified_resp = !pkt->hasSharers() &&
             pkt->cacheResponding();
         markInService(mshr, pending_modified_resp);
+        if (cacheLevel == 2 && mshr->isRevelator()) {
+            DPRINTF(RevelatorTiming, "send id=%llu kind=%s addr=%#lx\n",
+                    tgt_pkt->req->revelator->walkId(),
+                    tgt_pkt->req->revelator->isTable() ? "pte" : "data",
+                    mshr->blkAddr);
+        }
 
         if (pkt->isClean() && blk && blk->isSet(CacheBlk::DirtyBit)) {
             // A cache clean opearation is looking for a dirty

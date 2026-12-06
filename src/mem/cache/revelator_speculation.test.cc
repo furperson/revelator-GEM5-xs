@@ -15,20 +15,20 @@ using State = RevelatorSpeculation::State;
 
 TEST(RevelatorSpeculationTest, EpochRevokesPendingAndConfirmed)
 {
-    auto epoch = std::make_shared<uint64_t>(7);
-    RevelatorSpeculation pending(epoch, *epoch);
-    RevelatorSpeculation confirmed(epoch, *epoch, 21, true);
+    auto epoch = std::make_shared<RevelatorEpoch>();
+    RevelatorSpeculation pending(epoch, epoch->value());
+    RevelatorSpeculation confirmed(epoch, epoch->value(), 21, true);
     confirmed.resolve(true);
     ASSERT_EQ(confirmed.state(), State::Confirmed);
     ASSERT_EQ(pending.state(), State::Pending);
     EXPECT_EQ(confirmed.walkId(), 21);
     EXPECT_TRUE(confirmed.isTable());
 
-    ++*epoch;
+    epoch->advance();
     pending.resolve(true);
     EXPECT_EQ(pending.state(), State::Canceled);
     EXPECT_EQ(confirmed.state(), State::Canceled);
-    EXPECT_EQ(RevelatorSpeculation(epoch, *epoch).state(), State::Pending);
+    EXPECT_EQ(RevelatorSpeculation(epoch, epoch->value()).state(), State::Pending);
 }
 
 TEST(RevelatorSpeculationTest, RevocationIsTerminal)
@@ -45,6 +45,38 @@ TEST(RevelatorSpeculationTest, RevocationIsTerminal)
     confirmed.revoke();
     confirmed.resolve(true);
     EXPECT_EQ(confirmed.state(), State::Canceled);
+}
+
+TEST(RevelatorSpeculationTest, RevokeNotifiesOnceAndUnsubscribeDetaches)
+{
+    unsigned notifications = 0;
+    RevelatorSpeculation token;
+    token.subscribe(&notifications, [](void *owner) {
+        ++*static_cast<unsigned *>(owner);
+    });
+    token.resolve(true);
+    token.revoke();
+    token.revoke();
+    EXPECT_EQ(notifications, 1);
+    token.unsubscribe();
+}
+
+TEST(RevelatorSpeculationTest, EpochNotifiesConfirmedOwnerAfterJournalRelease)
+{
+    auto epoch = std::make_shared<RevelatorEpoch>();
+    auto token = std::make_shared<RevelatorSpeculation>(epoch, epoch->value());
+    unsigned notifications = 0;
+    token->subscribe(&notifications, [](void *owner) {
+        ++*static_cast<unsigned *>(owner);
+    });
+    token->resolve(true);
+    epoch->advance();
+    EXPECT_EQ(token->state(), State::Canceled);
+    EXPECT_EQ(notifications, 1);
+    token->unsubscribe();
+    token.reset();
+    epoch->advance();
+    EXPECT_EQ(notifications, 1);
 }
 
 } // anonymous namespace

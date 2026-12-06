@@ -128,6 +128,7 @@ namespace RiscvISA
             Tick hashReady = MaxTick;
             unsigned nextCandidate = 0;
             bool ptwStarted = false;
+            bool queued = false;
             bool leafRequested = false;
             std::array<RevelatorRecord, 4> records;
             unsigned count = 0;
@@ -185,6 +186,7 @@ namespace RiscvISA
             RevelatorWalk *revelator = nullptr;
             void authorizeRevelatorPte(PacketPtr pkt);
             void finishRevelator(Fault fault, bool squashed);
+            void finishNativeRequestors();
 
 
 
@@ -395,6 +397,7 @@ namespace RiscvISA
             statistics::Scalar revelatorNoContext;
             statistics::Scalar revelatorDuplicateCandidates;
             statistics::Scalar revelatorResponseErrors;
+            statistics::Scalar revelatorPeerSupplied;
             statistics::Scalar revelatorEarlyMatches;
             statistics::Scalar revelatorLateMatches;
             statistics::Scalar revelatorBeforePtw;
@@ -509,7 +512,7 @@ namespace RiscvISA
         unsigned revelatorActiveWalks = 0;
         bool demandPortBlocked = false;
         bool revelatorPortBlocked = false;
-        std::shared_ptr<uint64_t> revelatorEpoch;
+        std::shared_ptr<RevelatorEpoch> revelatorEpoch;
         unsigned revelatorIssueCursor = 0;
         EventFunctionWrapper revelatorIssueEvent{
             [this] { serviceRevelator(); }, name() + ".revelatorIssue"};
@@ -638,7 +641,7 @@ namespace RiscvISA
             revelatorRomRanges(enableRevelator ?
                 sys->getShadowRomRanges() : AddrRangeList{}),
             revelatorJournal(enableRevelator ? params.revelator_journal_size : 0),
-            revelatorEpoch(enableRevelator ? std::make_shared<uint64_t>(0)
+            revelatorEpoch(enableRevelator ? std::make_shared<RevelatorEpoch>()
                                            : nullptr),
             doL2TLBHitEvent([this]{dol2TLBHit();},name())
         {
