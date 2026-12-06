@@ -732,6 +732,11 @@ Walker::recvRevelator(PacketPtr pkt, RevelatorSenderState &sender)
             pkt->isError());
     if (pkt->isError()) {
         ++stats.revelatorResponseErrors;
+        // A late error can arrive after resolveRevelator() confirmed a
+        // still-pending candidate and passed its token to demand.  Revoke it
+        // so no consumer can authorize reuse from this failed request.
+        if (record.token)
+            record.token->revoke();
     } else if (pkt->cmd == MemCmd::UpgradeResp) {
         record.arrived = true;
         if (walk.resolved && record.lineMatch)
