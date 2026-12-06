@@ -80,6 +80,7 @@
 #include "mem/packet_queue.hh"
 #include "mem/qport.hh"
 #include "mem/request.hh"
+#include "mem/revelator_traffic.hh"
 #include "params/WriteAllocator.hh"
 #include "sim/arch_db.hh"
 #include "sim/clocked_object.hh"
@@ -344,6 +345,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
     {
       protected:
         bool revelatorRetry = false;
+        Tick revelatorDemandRetryAt = MaxTick;
         bool deferRevelatorConflict(PacketPtr pkt);
 
         virtual bool recvTimingSnoopResp(PacketPtr pkt) override;
@@ -1412,6 +1414,27 @@ class BaseCache : public ClockedObject, public CacheAccessor
         statistics::Scalar revelatorDataAccepted;
         statistics::Scalar revelatorPteAccepted;
         statistics::Scalar revelatorDemandBeforeFill;
+        statistics::Vector revelatorL2Admitted;
+        statistics::Vector revelatorL2Rejected;
+        statistics::Vector revelatorL2Sent;
+        statistics::Vector revelatorUnsentCanceledByKind;
+        statistics::Vector revelatorInFlightDiscardedByKind;
+        statistics::Vector revelatorIsolatedFilledByKind;
+        statistics::Vector revelatorIsolatedRemovedByKind;
+        statistics::Vector revelatorResidentStart;
+        statistics::Vector revelatorResidentEnd;
+        statistics::Vector revelatorReadyBeforeNeed;
+        statistics::Vector revelatorDemandBeforeReadyAuthorized;
+        statistics::Vector revelatorUseLeadTicks;
+        statistics::Vector revelatorLateUse;
+        statistics::Vector revelatorLateUseTicks;
+        statistics::Vector revelatorPtwOverlapTicks;
+        statistics::Vector revelatorRevokeToRemoveTicks;
+        statistics::Scalar revelatorDataReadyBeforeTranslation;
+        statistics::Scalar revelatorDataReadyAfterTranslation;
+        statistics::Scalar revelatorDataTranslationLeadTicks;
+        statistics::Scalar revelatorDemandConflictRetryTicks;
+        RevelatorTrafficStats traffic;
 
         /** Per-command statistics */
         std::vector<std::unique_ptr<CacheCmdStats>> cmd;
@@ -1426,6 +1449,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     void init() override;
     void resetStats() override;
+    void preDumpStats() override;
     DrainState drain() override;
     bool revelatorStateEmpty() const
     {

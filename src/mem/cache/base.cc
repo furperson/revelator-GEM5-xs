@@ -332,6 +332,24 @@ BaseCache::resetStats()
 {
     ClockedObject::resetStats();
     mshrQueue.resetOccupancyStats(curTick());
+    for (unsigned kind = 0; kind < 2; ++kind)
+        stats.revelatorResidentStart[kind] = 0;
+    for (const auto &line : revelatorLines) {
+        if (line.data)
+            ++stats.revelatorResidentStart[line.owner->isTable()];
+    }
+}
+
+void
+BaseCache::preDumpStats()
+{
+    ClockedObject::preDumpStats();
+    for (unsigned kind = 0; kind < 2; ++kind)
+        stats.revelatorResidentEnd[kind] = 0;
+    for (const auto &line : revelatorLines) {
+        if (line.data)
+            ++stats.revelatorResidentEnd[line.owner->isTable()];
+    }
 }
 
 Port &
@@ -1028,6 +1046,8 @@ BaseCache::recvTimingResp(PacketPtr pkt)
     assert(pkt->isResponse());
 
     stats.bytesRecv += pkt->getSize();
+    if (cacheLevel >= 2)
+        stats.traffic.response(pkt);
 
     // all header delay should be paid for by the crossbar, unless
     // this is a prefetch response from above
@@ -2622,6 +2642,21 @@ BaseCache::finishRevelatorAck(PacketPtr pkt, Tick when, bool success)
     cpuSidePort.schedTimingResp(pkt, when);
 }
 
+namespace
+{
+enum RevelatorReject
+{
+    InvalidRequest, Revoked, Pipe, Existing, Tag, Mshr, WriteBuffer,
+    NoSlot, NotRunning, RejectCount
+};
+
+unsigned
+revelatorRejectIndex(bool pte, RevelatorReject reason)
+{
+    return pte * RejectCount + reason;
+}
+}
+
 bool
 BaseCache::accessRevelator(PacketPtr pkt)
 {
@@ -2641,7 +2676,9 @@ BaseCache::accessRevelator(PacketPtr pkt)
     const bool secure = pkt->isSecure();
     const Tick lookup_at = clockEdge(lookupLatency) + pkt->headerDelay;
     if (req->revelator) {
+        const bool pte = req->revelator->isTable();
         if (drainState() != DrainState::Running) {
+            ++stats.revelatorL2Rejected[revelatorRejectIndex(pte, NotRunning)];
             DPRINTF(RevelatorTiming,
                     "notrunning id=%llu kind=%s addr=%#lx state=%d\n",
                     req->revelator->walkId(),
@@ -2653,14 +2690,25 @@ BaseCache::accessRevelator(PacketPtr pkt)
         reapRevelatorLines();
         // Only the direct, aligned candidate may reserve an isolated slot.
         // Prefer skipping existing/tagged/in-flight data to exposing it.
+        RevelatorReject reject = RejectCount;
         if (pkt->cmd != MemCmd::ReadReq || pkt->getAddr() != addr ||
             pkt->getSize() != blkSize || req->isUncacheable() ||
-            req->isStrictlyOrdered() || req->isLocalAccess() ||
-            req->revelator->state() == RevelatorSpeculation::State::Canceled ||
-            !dcacheMainPipeCanPrefetch() ||
-            findRevelatorLine(addr, secure) || tags->findBlock(addr, secure) ||
-            mshrQueue.findMatch(addr, secure) ||
-            writeBuffer.findMatch(addr, secure)) {
+            req->isStrictlyOrdered() || req->isLocalAccess())
+            reject = InvalidRequest;
+        else if (req->revelator->state() == RevelatorSpeculation::State::Canceled)
+            reject = Revoked;
+        else if (!dcacheMainPipeCanPrefetch())
+            reject = Pipe;
+        else if (findRevelatorLine(addr, secure))
+            reject = Existing;
+        else if (tags->findBlock(addr, secure))
+            reject = Tag;
+        else if (mshrQueue.findMatch(addr, secure))
+            reject = Mshr;
+        else if (writeBuffer.findMatch(addr, secure))
+            reject = WriteBuffer;
+        if (reject != RejectCount) {
+            ++stats.revelatorL2Rejected[revelatorRejectIndex(pte, reject)];
             DPRINTF(RevelatorTiming,
                     "skip id=%llu kind=%s addr=%#lx cmd=%s size=%u "
                     "pipe=%u existing=%u tag=%u mshr=%u wb=%u canceled=%u\n",
@@ -2696,6 +2744,7 @@ BaseCache::accessRevelator(PacketPtr pkt)
             }
         }
         if (free == revelatorLines.end()) {
+            ++stats.revelatorL2Rejected[revelatorRejectIndex(pte, NoSlot)];
             DPRINTF(RevelatorTiming, "noslot id=%llu kind=%s addr=%#lx\n",
                     req->revelator->walkId(),
                     req->revelator->isTable() ? "pte" : "data", addr);
@@ -2712,6 +2761,7 @@ BaseCache::accessRevelator(PacketPtr pkt)
                 l2->schedule(l2->revelatorReapEvent, l2->clockEdge(Cycles(1)));
         });
         ++revelatorSlots;
+        ++stats.revelatorL2Admitted[pte];
         pkt->headerDelay = pkt->payloadDelay = 0;
         allocateMissBuffer(pkt, lookup_at);
         return true;
@@ -2758,6 +2808,34 @@ BaseCache::accessRevelator(PacketPtr pkt)
         pkt->makeTimingResponse();
         pkt->headerDelay = pkt->payloadDelay = 0;
         ++(table ? stats.revelatorPteAccepted : stats.revelatorDataAccepted);
+        auto &owner = *line->owner;
+        owner.accept();
+        if (owner.firstNeedAt >= line->ready) {
+            stats.revelatorUseLeadTicks[table] += owner.firstNeedAt - line->ready;
+        } else {
+            ++stats.revelatorLateUse[table];
+            stats.revelatorLateUseTicks[table] += line->ready - owner.firstNeedAt;
+        }
+        const Tick deadline = table ? owner.authorizedAt :
+            owner.translationFinishedAt;
+        const Tick overlapStart = std::max(owner.issuedAt, owner.firstPtwReadAt);
+        const Tick overlapEnd = std::min(line->ready, deadline);
+        if (overlapEnd > overlapStart)
+            stats.revelatorPtwOverlapTicks[table] += overlapEnd - overlapStart;
+        if (!table && deadline != MaxTick) {
+            if (deadline >= line->ready)
+                ++stats.revelatorDataReadyBeforeTranslation;
+            else
+                ++stats.revelatorDataReadyAfterTranslation;
+            stats.revelatorDataTranslationLeadTicks +=
+                static_cast<int64_t>(deadline) -
+                static_cast<int64_t>(line->ready);
+        }
+        DPRINTF(RevelatorTiming,
+                "metrics_use id=%llu candidate=%u need=%llu ready=%llu "
+                "deadline=%llu tick=%llu\n", owner.walkId(),
+                owner.candidateIndex(), owner.firstNeedAt, line->ready,
+                deadline, curTick());
         DPRINTF(RevelatorTiming,
                 "accept id=%llu kind=%s addr=%#lx va=%#lx\n",
                 line->owner->walkId(), table ? "pte" : "data", addr,
@@ -2787,6 +2865,7 @@ BaseCache::cancelRevelatorMSHR(MSHR *mshr)
             line->owner->walkId(),
             line->owner->isTable() ? "pte" : "data", line->addr);
     ++stats.revelatorUnsentCanceled;
+    ++stats.revelatorUnsentCanceledByKind[line->owner->isTable()];
     assert(revelatorTransactions);
     --revelatorTransactions;
     if (mshrQueue.forceDeallocateTarget(mshr))
@@ -2813,6 +2892,11 @@ BaseCache::recvRevelatorResponse(PacketPtr pkt, MSHR *mshr)
     if (usable) {
         line->data.reset(pkt);
         ++stats.revelatorIsolatedFilled;
+        ++stats.revelatorIsolatedFilledByKind[line->owner->isTable()];
+        DPRINTF(RevelatorTiming,
+                "metrics_fill id=%llu candidate=%u ready=%llu\n",
+                line->owner->walkId(), line->owner->candidateIndex(),
+                line->ready);
         DPRINTF(RevelatorTiming, "fill id=%llu kind=%s addr=%#lx\n",
                 line->owner->walkId(),
                 line->owner->isTable() ? "pte" : "data", line->addr);
@@ -2821,6 +2905,7 @@ BaseCache::recvRevelatorResponse(PacketPtr pkt, MSHR *mshr)
                 line->owner->walkId(),
                 line->owner->isTable() ? "pte" : "data", line->addr);
         ++stats.revelatorInFlightDiscarded;
+        ++stats.revelatorInFlightDiscardedByKind[line->owner->isTable()];
         retireRevelatorLine(*line, !line->invalidated);
         // Response destruction is separate from slot/target release.
         delete pkt;
@@ -2862,6 +2947,11 @@ BaseCache::retireRevelatorLine(RevelatorLine &line, bool clean_evict)
                 line.addr, line.owner->state() ==
                     RevelatorSpeculation::State::Canceled);
         ++stats.revelatorIsolatedRemoved;
+        const bool table = line.owner->isTable();
+        ++stats.revelatorIsolatedRemovedByKind[table];
+        if (line.owner->revokedAt != MaxTick)
+            stats.revelatorRevokeToRemoveTicks[table] +=
+                curTick() - line.owner->revokedAt;
         line.data.reset();
     }
     if (clean_evict) {
@@ -3275,7 +3365,10 @@ BaseCache::sendMSHRQueuePacket(MSHR* mshr)
         pkt->setSatisfied();
     }
 
-    if (!memSidePort.sendTimingReq(pkt)) {
+    const bool accepted = memSidePort.sendTimingReq(pkt);
+    if (cacheLevel >= 2)
+        stats.traffic.request(pkt, accepted);
+    if (!accepted) {
         // we are awaiting a retry, but we
         // delete the packet and will be creating a new packet
         // when we get the opportunity
@@ -3299,6 +3392,7 @@ BaseCache::sendMSHRQueuePacket(MSHR* mshr)
             pkt->cacheResponding();
         markInService(mshr, pending_modified_resp);
         if (cacheLevel == 2 && mshr->isRevelator()) {
+            ++stats.revelatorL2Sent[tgt_pkt->req->revelator->isTable()];
             DPRINTF(RevelatorTiming, "send id=%llu kind=%s addr=%#lx\n",
                     tgt_pkt->req->revelator->walkId(),
                     tgt_pkt->req->revelator->isTable() ? "pte" : "data",
@@ -3344,7 +3438,10 @@ BaseCache::sendWriteQueuePacket(WriteQueueEntry* wq_entry)
     }
 
     // forward as is, both for evictions and uncacheable writes
-    if (!memSidePort.sendTimingReq(tgt_pkt)) {
+    const bool accepted = memSidePort.sendTimingReq(tgt_pkt);
+    if (cacheLevel >= 2)
+        stats.traffic.request(tgt_pkt, accepted);
+    if (!accepted) {
         if (track_response)
             outstandingUncacheableWrites.erase(tgt_pkt);
         // note that we have now masked any requestBus and
@@ -3729,8 +3826,69 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "Authorized PTE demands served from the isolated buffer"),
     ADD_STAT(revelatorDemandBeforeFill, statistics::units::Count::get(),
              "Same-line demands preceding the speculative reply"),
+    ADD_STAT(revelatorL2Admitted, statistics::units::Count::get(),
+             "Candidates reserving an isolated private L2 slot"),
+    ADD_STAT(revelatorL2Rejected, statistics::units::Count::get(),
+             "Private L2 candidate rejections by exclusive first cause"),
+    ADD_STAT(revelatorL2Sent, statistics::units::Count::get(),
+             "Candidate requests accepted at the private L2 downstream port"),
+    ADD_STAT(revelatorUnsentCanceledByKind, statistics::units::Count::get(),
+             "Candidates canceled before accepted downstream issue"),
+    ADD_STAT(revelatorInFlightDiscardedByKind, statistics::units::Count::get(),
+             "Downstream candidate replies discarded without a fill"),
+    ADD_STAT(revelatorIsolatedFilledByKind, statistics::units::Count::get(),
+             "Isolated fills by candidate kind"),
+    ADD_STAT(revelatorIsolatedRemovedByKind, statistics::units::Count::get(),
+             "Isolated fills removed without supplying an authorized request"),
+    ADD_STAT(revelatorResidentStart, statistics::units::Count::get(),
+             "Unconsumed isolated fills at stats reset"),
+    ADD_STAT(revelatorResidentEnd, statistics::units::Count::get(),
+             "Unconsumed isolated fills at stats dump"),
+    ADD_STAT(revelatorReadyBeforeNeed, statistics::units::Count::get(),
+             "Isolated lines ready at first authorized private L2 ingress"),
+    ADD_STAT(revelatorDemandBeforeReadyAuthorized, statistics::units::Count::get(),
+             "First authorized ingress finding its isolated slot not ready"),
+    ADD_STAT(revelatorUseLeadTicks, statistics::units::Tick::get(),
+             "Sum of ready-to-first-request ticks for on-time consumed fills"),
+    ADD_STAT(revelatorLateUse, statistics::units::Count::get(),
+             "Consumed fills that were not ready at initial authorized ingress"),
+    ADD_STAT(revelatorLateUseTicks, statistics::units::Tick::get(),
+             "Sum of first-request-to-ready ticks for late consumed fills"),
+    ADD_STAT(revelatorPtwOverlapTicks, statistics::units::Tick::get(),
+             "Sum of consumed candidate issue-to-ready overlap with PTW"),
+    ADD_STAT(revelatorRevokeToRemoveTicks, statistics::units::Tick::get(),
+             "Sum of revoke-to-removal ticks for revoked isolated fills"),
+    ADD_STAT(revelatorDataReadyBeforeTranslation, statistics::units::Count::get(),
+             "Consumed data lines ready by final translation"),
+    ADD_STAT(revelatorDataReadyAfterTranslation, statistics::units::Count::get(),
+             "Consumed data lines ready after final translation"),
+    ADD_STAT(revelatorDataTranslationLeadTicks, statistics::units::Tick::get(),
+             "Signed translation-finish minus ready ticks for data reuse"),
+    ADD_STAT(revelatorDemandConflictRetryTicks, statistics::units::Tick::get(),
+             "Time from a private L2 conflict to clearing its retry gate"),
+    traffic(this),
     cmd(MemCmd::NUM_MEM_CMDS)
 {
+    for (auto *stat : {&revelatorL2Admitted, &revelatorL2Sent,
+            &revelatorUnsentCanceledByKind, &revelatorInFlightDiscardedByKind,
+            &revelatorIsolatedFilledByKind, &revelatorIsolatedRemovedByKind,
+            &revelatorResidentStart, &revelatorResidentEnd,
+            &revelatorReadyBeforeNeed, &revelatorDemandBeforeReadyAuthorized,
+            &revelatorUseLeadTicks, &revelatorLateUse, &revelatorLateUseTicks,
+            &revelatorPtwOverlapTicks, &revelatorRevokeToRemoveTicks}) {
+        stat->init(2).subname(0, "data").subname(1, "pte");
+    }
+    static constexpr const char *reason[] = {
+        "invalid", "revoked", "pipe", "isolated", "tag", "mshr", "write_buffer",
+        "no_slot", "drain"
+    };
+    static_assert(std::size(reason) == RejectCount);
+    revelatorL2Rejected.init(2 * RejectCount);
+    for (unsigned i = 0; i < RejectCount; ++i) {
+        revelatorL2Rejected.subname(i, csprintf("data_%s", reason[i]));
+        revelatorL2Rejected.subname(RejectCount + i,
+                                   csprintf("pte_%s", reason[i]));
+    }
     for (int idx = 0; idx < MemCmd::NUM_MEM_CMDS; ++idx)
         cmd[idx].reset(new CacheCmdStats(c, MemCmd(idx).toString()));
 }
@@ -3744,6 +3902,7 @@ BaseCache::CacheStats::regStats()
 
     System *system = cache.system;
     const auto max_requestors = system->maxRequestors();
+    traffic.init(*system);
 
     reqArriveInterval.resize(cache.getActualSliceNum());
     for (int i = 0; i < reqArriveInterval.size(); i++) {
@@ -4094,6 +4253,8 @@ BaseCache::CpuSidePort::deferRevelatorConflict(PacketPtr pkt)
                     mshr->blkAddr);
         }
         owner->revoke();
+        if (revelatorDemandRetryAt == MaxTick)
+            revelatorDemandRetryAt = curTick();
     }
     revelatorRetry = true;
     return true;
@@ -4105,6 +4266,11 @@ BaseCache::CpuSidePort::retryRevelatorConflict()
     if (!revelatorRetry)
         return;
     revelatorRetry = false;
+    if (revelatorDemandRetryAt != MaxTick) {
+        cache.stats.revelatorDemandConflictRetryTicks +=
+            curTick() - revelatorDemandRetryAt;
+        revelatorDemandRetryAt = MaxTick;
+    }
     if (blocked) {
         mustSendRetry = true;
     } else if (!sendRetryEvent.scheduled()) {
@@ -4117,6 +4283,26 @@ bool
 BaseCache::CpuSidePort::recvTimingReq(PacketPtr pkt)
 {
     assert(pkt->isRequest());
+    if (cache.cacheLevel == 2 && pkt->req->revelatorUse) {
+        auto &owner = *pkt->req->revelatorUse;
+        if (owner.firstNeedAt == MaxTick &&
+            owner.state() != RevelatorSpeculation::State::Canceled) {
+            // PTE needs originate at the first authoritative leaf-read
+            // attempt; data needs are timed at the private L2 ingress.
+            owner.firstNeedAt = owner.isTable() && owner.authorizedAt != MaxTick
+                ? owner.authorizedAt : curTick();
+            const auto *line = cache.findRevelatorLine(
+                pkt->getBlockAddr(cache.blkSize), pkt->isSecure());
+            if (line && line->owner.get() == &owner) {
+                if (line->data && line->ready <= owner.firstNeedAt) {
+                    ++cache.stats.revelatorReadyBeforeNeed[owner.isTable()];
+                } else {
+                    ++cache.stats.revelatorDemandBeforeReadyAuthorized[
+                        owner.isTable()];
+                }
+            }
+        }
+    }
 
     if (cache.system->bypassCaches()) {
         // Just forward the packet if caches are disabled.

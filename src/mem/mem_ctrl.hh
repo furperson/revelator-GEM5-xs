@@ -57,6 +57,7 @@
 #include "enums/MemSched.hh"
 #include "mem/qos/mem_ctrl.hh"
 #include "mem/qport.hh"
+#include "mem/revelator_traffic.hh"
 #include "params/MemCtrl.hh"
 #include "sim/eventq.hh"
 
@@ -619,6 +620,7 @@ class MemCtrl : public qos::MemCtrl
         // per-requestor raed and write average memory access latency
         statistics::Formula requestorReadAvgLat;
         statistics::Formula requestorWriteAvgLat;
+        RevelatorTrafficStats traffic;
     };
 
     CtrlStats stats;
@@ -689,6 +691,11 @@ class MemCtrl : public qos::MemCtrl
     uint64_t revelatorQueueEntries() const
     {
         return totalReadQueueSize + respQueue.size() + totalWriteQueueSize;
+    }
+
+    std::array<uint64_t, 3> revelatorQueueBreakdown() const
+    {
+        return {totalReadQueueSize, totalWriteQueueSize, respQueue.size()};
     }
 
     /** Configured queue capacity used to normalize occupancy. */

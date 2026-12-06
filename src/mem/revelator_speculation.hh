@@ -7,10 +7,32 @@
 #include <memory>
 #include <utility>
 
+#include "base/types.hh"
+#include "sim/cur_tick.hh"
+
 namespace gem5
 {
 
 class RevelatorSpeculation;
+
+// Shared only by the live candidates of an issued group, not by the
+// translation request (which can itself carry one of the candidate tokens).
+struct RevelatorGroupUse
+{
+    void *walker;
+    void (*record)(void *, unsigned);
+    uint8_t accepted = 0;
+
+    void accept(bool table)
+    {
+        const unsigned kind = table ? 2 : 1;
+        if (!accepted)
+            record(walker, 0);
+        if (!(accepted & (1U << kind)))
+            record(walker, kind);
+        accepted |= 1U << kind;
+    }
+};
 
 /** Tracks live tokens, including confirmed tokens no longer in the journal. */
 class RevelatorEpoch
@@ -37,9 +59,10 @@ class RevelatorSpeculation
 
     RevelatorSpeculation(std::shared_ptr<RevelatorEpoch> epoch,
                          uint64_t snapshot, uint64_t walk_id = 0,
-                         bool table = false)
+                         bool table = false, unsigned index = 0,
+                         std::shared_ptr<RevelatorGroupUse> group = {})
         : epoch(std::move(epoch)), snapshot(snapshot), ownerWalk(walk_id),
-          table(table)
+          table(table), index(index), group(std::move(group))
     {
         if (this->epoch) {
             next = this->epoch->head;
@@ -67,6 +90,22 @@ class RevelatorSpeculation
 
     uint64_t walkId() const { return ownerWalk; }
     bool isTable() const { return table; }
+    unsigned candidateIndex() const { return index; }
+    void accept()
+    {
+        acceptedAt = curTick();
+        if (group)
+            group->accept(table);
+    }
+
+    // Diagnostic timestamps, independent of validity and coherence state.
+    Tick issuedAt = MaxTick;
+    Tick firstPtwReadAt = MaxTick;
+    Tick authorizedAt = MaxTick;
+    Tick translationFinishedAt = MaxTick;
+    Tick acceptedAt = MaxTick;
+    Tick firstNeedAt = MaxTick;
+    Tick revokedAt = MaxTick;
 
     void resolve(bool correct)
     {
@@ -84,6 +123,7 @@ class RevelatorSpeculation
         if (verdict == State::Canceled)
             return;
         verdict = State::Canceled;
+        revokedAt = curTick();
         if (notifyOwner)
             notifyOwner(owner);
     }
@@ -110,6 +150,8 @@ class RevelatorSpeculation
     const uint64_t snapshot = 0;
     const uint64_t ownerWalk = 0;
     const bool table = false;
+    const unsigned index = 0;
+    const std::shared_ptr<RevelatorGroupUse> group;
     RevelatorSpeculation *previous = nullptr;
     RevelatorSpeculation *next = nullptr;
     void *owner = nullptr;

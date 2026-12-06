@@ -41,6 +41,7 @@
 
 #include <array>
 #include <deque>
+#include <initializer_list>
 #include <vector>
 
 #include "arch/generic/mmu.hh"
@@ -63,6 +64,7 @@ namespace gem5
 
 class ThreadContext;
 class RevelatorBandwidthMonitor;
+struct RevelatorGroupUse;
 
 namespace RiscvISA
 {
@@ -117,6 +119,7 @@ namespace RiscvISA
             bool pending = false;
             bool arrived = false;
             bool authorized = false;
+            bool addressMeasured = false;
             bool lineMatch = false;
         };
 
@@ -139,6 +142,13 @@ namespace RiscvISA
             bool ptwStarted = false;
             bool queued = false;
             bool leafRequested = false;
+            Addr measuredLeafPte = 0;
+            Tick firstPtwReadAt = MaxTick;
+            std::shared_ptr<RevelatorGroupUse> groupUse;
+            std::array<bool, 3> issuedKinds{};
+            std::array<bool, 3> exactKinds{};
+            std::array<bool, 3> lineKinds{};
+            unsigned issuedData = 0;
             std::array<RevelatorRecord, 4> records;
             unsigned count = 0;
             unsigned pending = 0;
@@ -200,6 +210,14 @@ namespace RiscvISA
             bool revelatorTrainingEligible = false;
             bool revelatorTrainingCounted = false;
             bool revelatorLeafReady = false;
+            Tick walkStartedAt = MaxTick;
+            Tick firstReadAt = MaxTick;
+            uint64_t walkLatencyEpoch = 0;
+            bool measureMissAdmission = false;
+            bool hasEligibleGroup = false;
+            bool walkFromNonleaf = false;
+            void finishWalkLatency(unsigned outcome);
+            void attachRevelatorGroup(const RequestPtr &req);
             void authorizeRevelatorPte(PacketPtr pkt);
             void finishRevelator(Fault fault, bool squashed);
             void finishNativeRequestors();
@@ -388,6 +406,18 @@ namespace RiscvISA
         // State for functional accesses (only need one of these per walker)
         WalkerState funcState;
 
+        // A histogram and exact sum for each mutually exclusive sample class.
+        struct LatencyStats : public statistics::Group
+        {
+            LatencyStats(statistics::Group *parent, const char *name,
+                         std::initializer_list<const char *> classes);
+            void sample(unsigned index, Tick ticks);
+
+            statistics::Vector count;
+            statistics::Vector sum;
+            std::vector<std::unique_ptr<statistics::Histogram>> histogram;
+        };
+
         /**
          * PTW memory-side statistics. These counters intentionally track only
          * the requests that leave the walker and the time window during which
@@ -444,11 +474,68 @@ namespace RiscvISA
             statistics::Scalar revelatorAccuracyTier2;
             statistics::Scalar revelatorAccuracyTier3;
             statistics::Scalar revelatorAccuracyMaskedTiers;
+            statistics::Scalar revelatorEligibleGroups;
+            statistics::Scalar revelatorEligibleBoundGroups;
+            statistics::Scalar revelatorEligibleReadGroups;
+            statistics::Scalar revelatorEligibleBoundReadGroups;
+            statistics::Scalar revelatorJoinedWalk;
+            statistics::Scalar revelatorMissWithoutWalk;
+            statistics::Scalar revelatorMissRelookupHit;
+            statistics::Scalar revelatorStaleWalks;
+            statistics::Vector revelatorDecisionsWithIssue;
+            statistics::Vector revelatorGroupsExactMatch;
+            statistics::Vector revelatorGroupsLineMatch;
+            statistics::Vector revelatorGroupsReused;
+            statistics::Vector revelatorIssuedGroupsNoPtw;
+            statistics::Vector revelatorCandidatesEvaluable;
+            statistics::Vector revelatorCandidatesExactMatch;
+            statistics::Vector revelatorCandidatesLineMatch;
+            statistics::Vector revelatorAuthorized;
+            statistics::Vector revelatorAckFilled;
+            statistics::Vector revelatorAckError;
+            statistics::Vector revelatorAckPeer;
+            statistics::Vector revelatorCandidateSkips;
+            statistics::Scalar revelatorJournalAdmissionAttempts;
+            statistics::Scalar revelatorJournalAdmitted;
+            statistics::Scalar revelatorJournalReleased;
+            statistics::Scalar revelatorJournalOpenStart;
+            statistics::Scalar revelatorJournalOpenEnd;
+            statistics::Scalar revelatorJournalPeak;
+            statistics::Scalar revelatorJournalOccupancyTicks;
+            statistics::Scalar revelatorJournalLifetimeTicks;
+            statistics::Vector revelatorPendingStart;
+            statistics::Vector revelatorPendingEnd;
+            statistics::Scalar revelatorReadDecisions;
+            statistics::Vector revelatorReadBudget;
+            statistics::Vector revelatorReadMaskedTiers;
+            statistics::Vector revelatorReadPlannedDegree;
+            statistics::Vector revelatorReadIssuedDegree;
+            statistics::Scalar revelatorPtwStartedGroups;
+            statistics::Scalar demandTranslationStarts;
+            statistics::Scalar demandL2MissStarts;
+            statistics::Scalar ptwWalkStarts;
+            statistics::Scalar ptwPacketServiceStarts;
+            statistics::Scalar latencyCohortStartTick;
+            statistics::Scalar latencyCohortEndTick;
+            statistics::Scalar revelatorProvisionalMisses;
+            statistics::Scalar demandTranslationPreEpochCompletions;
+            statistics::Scalar ptwWalkPreEpochCompletions;
+            statistics::Scalar ptwReadPreEpochCompletions;
+            LatencyStats demandTranslationLatencyTicks;
+            LatencyStats demandL2MissToFinishTicks;
+            LatencyStats ptwWalkLatencyTicks;
+            LatencyStats ptwMissToAdmissionTicks;
+            LatencyStats ptwAdmissionToFirstReadTicks;
+            LatencyStats ptwFirstReadToFinishTicks;
+            LatencyStats ptwReadLatencyTicks;
         } stats;
 
         struct WalkerSenderState : public Packet::SenderState
         {
             WalkerState *senderWalk;
+            Tick sentAt = 0;
+            uint64_t latencyEpoch = 0;
+            unsigned packetClass = 0;
             explicit WalkerSenderState(WalkerState *state)
                 : senderWalk(state)
             {}
@@ -466,6 +553,11 @@ namespace RiscvISA
       public:
         bool revelatorEnabled() const { return enableRevelator; }
         bool revelatorStateEmpty() const { return revelatorActiveWalks == 0; }
+        void beginTimingTranslation(const RequestPtr &req);
+        void markTranslationLeafMiss(const RequestPtr &req, bool nonleaf);
+        void finishTimingTranslation(Fault fault, const RequestPtr &req,
+                                     ThreadContext *tc, BaseMMU::Mode mode,
+                                     BaseMMU::Translation *translation);
         void observeRevelatorMiss(ThreadContext *tc,
                                   BaseMMU::Translation *translation,
                                   const RequestPtr &req, BaseMMU::Mode mode);
@@ -558,6 +650,16 @@ namespace RiscvISA
         uint64_t nextRevelatorWalkId = 0;
         uint64_t nextRevelatorDecisionId = 0;
         unsigned revelatorActiveWalks = 0;
+        std::array<unsigned, 3> revelatorPending{};
+        Tick revelatorJournalUpdatedAt = 0;
+        Tick statsEpochStart = 0;
+        Tick latencyCohortEnd = MaxTick;
+        uint64_t latencyEpoch = 1;
+        uint64_t activeLatencyEpoch() const
+        {
+            return latencyCohortEnd == MaxTick ? latencyEpoch : 0;
+        }
+        void countEligibleGroup(const RequestPtr &req, BaseMMU::Mode mode);
         bool demandPortBlocked = false;
         bool revelatorPortBlocked = false;
         std::shared_ptr<RevelatorEpoch> revelatorEpoch;
@@ -573,6 +675,9 @@ namespace RiscvISA
         void serviceRevelator();
         void wakeRevelator(Tick when);
         void issueRevelator(RevelatorWalk &walk, unsigned index);
+        void measureRevelatorAddress(RevelatorWalk &walk, bool table,
+                                      Addr actual);
+        void updateRevelatorJournalStats();
         void resolveRevelator(RevelatorWalk &walk, const char *reason,
                               bool usable, Addr data = 0);
         bool safeRevelatorLine(Addr line, PrivilegeMode mode) const;

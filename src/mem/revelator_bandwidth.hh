@@ -41,7 +41,7 @@ class RevelatorBandwidthMonitor : public ClockedObject
   private:
     struct MonitorStats : public statistics::Group
     {
-        MonitorStats(statistics::Group *parent);
+        MonitorStats(statistics::Group *parent, unsigned max_degree);
 
         statistics::Scalar revelatorBwPeriods;
         statistics::Scalar revelatorBwBudgetUp;
@@ -51,6 +51,11 @@ class RevelatorBandwidthMonitor : public ClockedObject
         statistics::Scalar revelatorBwQueueEntries;
         statistics::Scalar revelatorBwQueueCapacity;
         statistics::Scalar revelatorBwUtilizationPermille;
+        statistics::Scalar revelatorBwSampleCycles;
+        statistics::Scalar revelatorBwHighPeriods;
+        statistics::Scalar revelatorBwLowPeriods;
+        statistics::Vector revelatorBwPeriodsByBudget;
+        statistics::Histogram revelatorBwQueueOccupancy;
     } stats;
 
     std::vector<memory::MemCtrl *> memCtrls;
@@ -70,7 +75,7 @@ class RevelatorBandwidthMonitor : public ClockedObject
     EventFunctionWrapper sampleEvent;
 
     uint64_t totalAcceptedBytes() const;
-    uint64_t totalQueueEntries() const;
+    std::array<uint64_t, 3> totalQueueBreakdown() const;
     uint64_t totalQueueCapacity() const;
     void sample();
 };

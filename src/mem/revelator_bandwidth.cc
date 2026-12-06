@@ -9,7 +9,7 @@ namespace gem5
 {
 
 RevelatorBandwidthMonitor::MonitorStats::MonitorStats(
-    statistics::Group *parent)
+    statistics::Group *parent, unsigned max_degree)
     : statistics::Group(parent),
       ADD_STAT(revelatorBwPeriods, statistics::units::Count::get(),
                "Completed bandwidth sampling periods"),
@@ -26,13 +26,27 @@ RevelatorBandwidthMonitor::MonitorStats::MonitorStats(
       ADD_STAT(revelatorBwQueueCapacity, statistics::units::Count::get(),
                "Sum of sampled memory-controller queue capacities"),
       ADD_STAT(revelatorBwUtilizationPermille, statistics::units::Ratio::get(),
-               "Sum of sampled utilization in permille")
+               "Sum of sampled utilization in permille"),
+      ADD_STAT(revelatorBwSampleCycles, statistics::units::Cycle::get(),
+               "CPU cycles covered by bandwidth samples"),
+      ADD_STAT(revelatorBwHighPeriods, statistics::units::Count::get(),
+               "Sampling intervals classified as high utilization"),
+      ADD_STAT(revelatorBwLowPeriods, statistics::units::Count::get(),
+               "Sampling intervals classified as low utilization"),
+      ADD_STAT(revelatorBwPeriodsByBudget, statistics::units::Count::get(),
+               "Sampling interval counts by updated budget"),
+      ADD_STAT(revelatorBwQueueOccupancy, statistics::units::Count::get(),
+               "Histogram of queue entries per bandwidth sample")
 {
+    revelatorBwPeriodsByBudget.init(max_degree + 1);
+    for (unsigned budget = 0; budget <= max_degree; ++budget)
+        revelatorBwPeriodsByBudget.subname(budget, std::to_string(budget));
+    revelatorBwQueueOccupancy.init(32);
 }
 
 RevelatorBandwidthMonitor::RevelatorBandwidthMonitor(const Params &p)
     : ClockedObject(p),
-      stats(this),
+      stats(this, p.max_degree),
       memCtrls(p.mem_ctrls.begin(), p.mem_ctrls.end()),
       period(p.period),
       capacity(p.capacity),
@@ -58,12 +72,15 @@ RevelatorBandwidthMonitor::totalAcceptedBytes() const
     return total;
 }
 
-uint64_t
-RevelatorBandwidthMonitor::totalQueueEntries() const
+std::array<uint64_t, 3>
+RevelatorBandwidthMonitor::totalQueueBreakdown() const
 {
-    uint64_t total = 0;
-    for (const auto *ctrl : memCtrls)
-        total += ctrl->revelatorQueueEntries();
+    std::array<uint64_t, 3> total{};
+    for (const auto *ctrl : memCtrls) {
+        const auto counts = ctrl->revelatorQueueBreakdown();
+        for (unsigned i = 0; i < total.size(); ++i)
+            total[i] += counts[i];
+    }
     return total;
 }
 
@@ -127,8 +144,10 @@ RevelatorBandwidthMonitor::sample()
         return;
     }
 
-    const uint64_t queued = totalQueueEntries();
+    const auto queues = totalQueueBreakdown();
+    const uint64_t queued = queues[0] + queues[1] + queues[2];
     const uint64_t queueCapacity = totalQueueCapacity();
+    const auto oldBudget = currentBudget;
     const auto decision = RiscvISA::revelatorBandwidthStep(
         bytes - lastBytes, queued, queueCapacity, elapsedCycles, capacity,
         lowPercent, highPercent, maxDegree, currentBudget);
@@ -137,6 +156,11 @@ RevelatorBandwidthMonitor::sample()
     ++sampledPeriods;
 
     ++stats.revelatorBwPeriods;
+    stats.revelatorBwSampleCycles += elapsedCycles;
+    stats.revelatorBwHighPeriods += decision.high;
+    stats.revelatorBwLowPeriods += decision.low;
+    ++stats.revelatorBwPeriodsByBudget[currentBudget];
+    stats.revelatorBwQueueOccupancy.sample(queued);
     stats.revelatorBwAcceptedBytes += bytes - lastBytes;
     stats.revelatorBwQueueEntries += queued;
     stats.revelatorBwQueueCapacity += queueCapacity;
@@ -155,6 +179,11 @@ RevelatorBandwidthMonitor::sample()
             sampledPeriods, bytes - lastBytes, queued, queueCapacity,
             decision.utilization, decision.high, decision.low, currentBudget,
             decision.up, decision.down);
+    DPRINTF(RevelatorBandwidth,
+            "metrics_interval start=%llu end=%llu cycles=%llu old_budget=%u "
+            "budget=%u read=%llu write=%llu response=%llu\n",
+            lastTick, now, elapsedCycles, oldBudget, currentBudget,
+            queues[0], queues[1], queues[2]);
 
     lastBytes = bytes;
     lastTick = now;

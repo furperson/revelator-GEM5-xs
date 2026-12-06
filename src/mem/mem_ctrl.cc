@@ -440,6 +440,7 @@ MemCtrl::recvTimingReq(PacketPtr pkt)
             // remember that we have to retry this port
             retryWrReq = true;
             stats.numWrRetry++;
+            stats.traffic.request(pkt, false);
             return false;
         } else {
             addToWriteQueue(pkt, pkt_count, dram);
@@ -460,6 +461,7 @@ MemCtrl::recvTimingReq(PacketPtr pkt)
             // remember that we have to retry this port
             retryRdReq = true;
             stats.numRdRetry++;
+            stats.traffic.request(pkt, false);
             return false;
         } else {
             if (!addToReadQueue(pkt, pkt_count, dram)) {
@@ -476,6 +478,7 @@ MemCtrl::recvTimingReq(PacketPtr pkt)
     }
 
     revelatorAcceptedBytesCount += size;
+    stats.traffic.request(pkt, true);
     return true;
 }
 
@@ -627,6 +630,7 @@ MemCtrl::accessAndRespond(PacketPtr pkt, Tick static_latency,
     if (needsResponse) {
         // access already turned the packet into a response
         assert(pkt->isResponse());
+        stats.traffic.response(pkt);
         // response_time consumes the static latency and is charged also
         // with headerDelay that takes into account the delay provided by
         // the xbar and also the payloadDelay that takes into account the
@@ -812,6 +816,7 @@ MemCtrl::doBurstAccess(MemPacket* mem_pkt, MemInterface* mem_intr)
     // Update the common bus stats
     if (mem_pkt->isRead()) {
         ++readsThisTime;
+        stats.traffic.readBurst(mem_pkt->pkt, cmd_at - mem_pkt->entryTime);
         // Update latency stats
         stats.requestorReadTotalLat[mem_pkt->requestorId()] +=
             mem_pkt->readyTime - mem_pkt->entryTime;
@@ -1253,7 +1258,8 @@ MemCtrl::CtrlStats::CtrlStats(MemCtrl &_ctrl)
              "Per-requestor read average memory access latency"),
     ADD_STAT(requestorWriteAvgLat, statistics::units::Rate<
                 statistics::units::Tick, statistics::units::Count>::get(),
-             "Per-requestor write average memory access latency")
+             "Per-requestor write average memory access latency"),
+    traffic(this)
 {
 }
 
@@ -1264,6 +1270,7 @@ MemCtrl::CtrlStats::regStats()
 
     assert(ctrl.system());
     const auto max_requestors = ctrl.system()->maxRequestors();
+    traffic.init(*ctrl.system(), true);
 
     avgRdQLen.precision(2);
     avgWrQLen.precision(2);

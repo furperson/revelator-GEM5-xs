@@ -1931,6 +1931,7 @@ TLB::L2TLBSendRequest(Fault fault, TlbEntry *e_l2tlb, const RequestPtr &req,
             return std::make_pair(true, fault);
         }
     } else {
+        walker->markTranslationLeafMiss(req, true);
         if (!from_miss_queue && fault == NoFault)
             walker->observeRevelatorMiss(tc, translation, req, mode);
         if (translation != nullptr && !from_miss_queue && !is_prefetch &&
@@ -1968,7 +1969,7 @@ TLB::retryTimingPtwMiss(ThreadContext *tc,
     Fault fault = translate(req, tc, translation, mode, delayed, from_miss_queue);
     if (!delayed || fault != NoFault) {
         walker->abandonRevelatorMiss(req);
-        translation->finish(fault, req, tc, mode);
+        walker->finishTimingTranslation(fault, req, tc, mode, translation);
         return true;
     }
     return false;
@@ -2610,6 +2611,7 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
             if (traceFlag)
                 DPRINTF(TLBtrace, "tlb miss vaddr %#x pc %#x\n", vaddr_trace, req->getPC());
             int walk_level = satp.mode == AddrXlateMode::SV48 ? 3 : 2;
+            walker->markTranslationLeafMiss(req, false);
             if (!from_miss_queue)
                 walker->observeRevelatorMiss(tc, translation, req, mode);
             if (translation != nullptr && !from_miss_queue && !is_prefetch &&
@@ -2922,9 +2924,11 @@ TLB::translateTiming(const RequestPtr &req, ThreadContext *tc,
 {
     bool delayed;
     assert(translation);
+    if (mode != BaseMMU::Execute && !req->isPrefetch())
+        walker->beginTimingTranslation(req);
     Fault fault = translate(req, tc, translation, mode, delayed);
     if (!delayed){
-        translation->finish(fault, req, tc, mode);
+        walker->finishTimingTranslation(fault, req, tc, mode, translation);
     }
     else
         translation->markDelayed();
