@@ -362,6 +362,12 @@ class MSHR : public QueueEntry, public Printable
         return targets.allocOnFill;
     }
 
+    /** An isolated transport must never take an ordinary cache target. */
+    bool isRevelator() const
+    {
+        return !targets.empty() && bool(targets.front().pkt->req->revelator);
+    }
+
     /**
      * Determine if there are non-deferred requests from other caches
      *

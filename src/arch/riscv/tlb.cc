@@ -736,6 +736,14 @@ TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t transla
         }
     }
 
+    if (newEntry && !newEntry->isCompressed &&
+        newEntry->logBytes != entry.logBytes) {
+        // A prefix hit can cover a different page size. Replace its trie
+        // entry instead of updating the PPN under the old prefix.
+        remove(newEntry - tlb.data());
+        newEntry = nullptr;
+    }
+
     if (newEntry) {
         if (entry.isCompressed && translateMode == direct &&
             newEntry->isCompressed && newEntry->l1CompressedNarrow)
@@ -766,7 +774,9 @@ TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t transla
             newEntry->vaddr = new_entry_base;
         }
 
-        // update PTE flags (maybe we set the dirty/writable flag)
+        // Keep the physical page and the PTE in sync on a refill.
+        if (!newEntry->isCompressed)
+            newEntry->paddr = entry.paddr;
         newEntry->pte = entry.pte;
         Addr newEntryAddr = buildKey(newEntry->vaddr, newEntry->asid, translateMode);
         Addr vpnAddr = buildKey(entry.vaddr, entry.asid, translateMode);
@@ -906,6 +916,8 @@ TLB::L2TLBInsertIn(Addr vpn, const TlbEntry &entry, int choose, EntryList *List,
         return newEntry;
     }
     if (newEntry) {
+        // Line fills also revisit previously invalid neighboring PTEs.
+        newEntry->paddr = entry.paddr;
         newEntry->pte = entry.pte;
         if (newEntry->vaddr != vpn) {
             Addr newEntryAddr = ((buildKey(newEntry->vaddr, newEntry->asid, translateMode) >> 12) << 12);
@@ -1016,6 +1028,8 @@ TLB::demapPage(Addr vpn, uint64_t asid)
         panic("l2tlb is fault\n");
 
     l2tlb->advanceTranslationGen();
+    if (is_dtlb && walker)
+        walker->invalidateRevelator();
 
     auto vaddrMatches = [vpn](const TlbEntry &entry) {
         if (entry.isCompressed && entry.translateMode == direct) {
@@ -1179,6 +1193,8 @@ void
 TLB::flushAll()
 {
     size_t i;
+    if (is_dtlb && walker)
+        walker->invalidateRevelator();
     if (is_L1tlb)
         sharedL2()->advanceTranslationGen();
     if (isStage2 || isTheSharedL2)
@@ -1907,7 +1923,7 @@ TLB::L2TLBSendRequest(Fault fault, TlbEntry *e_l2tlb, const RequestPtr &req,
     const bool is_prefetch = req->isPrefetch();
 
     if (hitInSp) {
-        if (fault == NoFault) {
+        if (fault == NoFault && translation != nullptr) {
             paddr = e_l2tlb->paddr << PageShift | (vaddr & mask(e_l2tlb->logBytes));
             walker->doL2TLBHitSchedule(req, tc, translation, mode, paddr, *e_l2tlb,
                                        direct, captureTranslationContext(tc, req, mode), 1);
@@ -1915,6 +1931,9 @@ TLB::L2TLBSendRequest(Fault fault, TlbEntry *e_l2tlb, const RequestPtr &req,
             return std::make_pair(true, fault);
         }
     } else {
+        walker->markTranslationLeafMiss(req, true);
+        if (!from_miss_queue && fault == NoFault)
+            walker->observeRevelatorMiss(tc, translation, req, mode);
         if (translation != nullptr && !from_miss_queue && !is_prefetch &&
             walker->hasPendingPtwMiss()) {
             walker->enqueuePtwMiss(tc, translation, req, mode, false);
@@ -1949,7 +1968,8 @@ TLB::retryTimingPtwMiss(ThreadContext *tc,
     req->setPte(0);
     Fault fault = translate(req, tc, translation, mode, delayed, from_miss_queue);
     if (!delayed || fault != NoFault) {
-        translation->finish(fault, req, tc, mode);
+        walker->abandonRevelatorMiss(req);
+        walker->finishTimingTranslation(fault, req, tc, mode, translation);
         return true;
     }
     return false;
@@ -2478,7 +2498,7 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
             fault = L2TLBCheck(e[L_L2L0]->pte, L2L0CheckLevel, status, pmode, vaddr, mode, req, false, false);
             if (hitInSp) {
                 e[0] = e[L_L2L0];
-                if (fault == NoFault) {
+                if (fault == NoFault && translation != nullptr) {
                     paddr = e[0]->paddr << PageShift | (vaddr & mask(e[0]->logBytes));
                     DPRINTF(TLBVerbosel2, "vaddr %#x,paddr %#x,pc %#x\n", vaddr, paddr, req->getPC());
                     walker->doL2TLBHitSchedule(req, tc, translation, mode, paddr,
@@ -2591,6 +2611,9 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
             if (traceFlag)
                 DPRINTF(TLBtrace, "tlb miss vaddr %#x pc %#x\n", vaddr_trace, req->getPC());
             int walk_level = satp.mode == AddrXlateMode::SV48 ? 3 : 2;
+            walker->markTranslationLeafMiss(req, false);
+            if (!from_miss_queue)
+                walker->observeRevelatorMiss(tc, translation, req, mode);
             if (translation != nullptr && !from_miss_queue && !is_prefetch &&
                 walker->hasPendingPtwMiss()) {
                 walker->enqueuePtwMiss(tc, translation, req, mode, false);
@@ -2901,9 +2924,11 @@ TLB::translateTiming(const RequestPtr &req, ThreadContext *tc,
 {
     bool delayed;
     assert(translation);
+    if (mode != BaseMMU::Execute && !req->isPrefetch())
+        walker->beginTimingTranslation(req);
     Fault fault = translate(req, tc, translation, mode, delayed);
     if (!delayed){
-        translation->finish(fault, req, tc, mode);
+        walker->finishTimingTranslation(fault, req, tc, mode, translation);
     }
     else
         translation->markDelayed();
@@ -3025,28 +3050,29 @@ TLB::finalizePhysical(const RequestPtr &req,
 void
 TLB::serialize(CheckpointOut &cp) const
 {
-    // Only store the entries in use.
-    printf("serialize\n");
-    uint32_t _size = size - freeList.size();
+    // The shared L2 uses separate banks; only the L1 trie is serialized.
+    uint32_t _size = is_L1tlb ? size - freeList.size() : 0;
     SERIALIZE_SCALAR(_size);
     SERIALIZE_SCALAR(lruSeq);
 
     uint32_t _count = 0;
-    for (uint32_t x = 0; x < size; x++) {
-        if (tlb[x].trieHandle != nullptr)
-            tlb[x].serializeSection(cp, csprintf("Entry%d", _count++));
+    if (is_L1tlb) {
+        for (uint32_t x = 0; x < size; x++) {
+            if (tlb[x].trieHandle != nullptr)
+                tlb[x].serializeSection(cp, csprintf("Entry%d", _count++));
+        }
     }
 }
 
 void
 TLB::unserialize(CheckpointIn &cp)
 {
-    // Do not allow to restore with a smaller tlb.
-    printf("unserialize\n");
+    // Validate against the destination pool, not the configured tag count.
     uint32_t _size;
     UNSERIALIZE_SCALAR(_size);
-    if (_size > size) {
-        fatal("TLB size less than the one in checkpoint!");
+    if (_size > freeList.size()) {
+        fatal("Checkpoint has %u L1 TLB entries but %s has %zu free slots",
+              _size, name(), freeList.size());
     }
 
     UNSERIALIZE_SCALAR(lruSeq);

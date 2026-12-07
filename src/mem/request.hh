@@ -65,6 +65,7 @@
 #include "cpu/o3/dyn_inst_xsmeta.hh"
 #include "enums/PrefetchSourceType.hh"
 #include "mem/htm.hh"
+#include "mem/revelator_speculation.hh"
 #include "sim/cur_tick.hh"
 
 namespace gem5
@@ -141,6 +142,27 @@ class Request
     typedef uint64_t FlagsType;
     typedef uint8_t ArchFlagsType;
     typedef gem5::Flags<FlagsType> Flags;
+
+    /** Optional ownership and verdict of a Revelator timing read. */
+    std::shared_ptr<RevelatorSpeculation> revelator;
+
+    /** Authority for this request alone to consume an isolated line. */
+    std::shared_ptr<RevelatorSpeculation> revelatorUse;
+
+    /** Walker traffic class; survives copies into cache and memory packets. */
+    bool ptwPrefetch = false;
+
+    // Timing translation state is per original request (per split fragment).
+    // Copies used below the MMU intentionally start without these timestamps.
+    Tick translationStartedAt = MaxTick;
+    Tick translationLeafMissAt = MaxTick;
+    uint64_t translationLatencyEpoch = 0;
+    uint64_t translationMissLatencyEpoch = 0;
+    bool translationMissNonleaf = false;
+    bool revelatorEligible = false;
+    bool revelatorBoundMiss = false;
+    bool revelatorGroupAssigned = false;
+    bool translationWalkAttached = false;
 
     enum : FlagsType
     {
@@ -617,7 +639,9 @@ class Request
     std::unique_ptr<ScalarReadBytes> scalarReadGolden;
 
     Request(const Request& other)
-        : _paddr(other._paddr), _size(other._size),
+        : revelator(other.revelator), revelatorUse(other.revelatorUse),
+          ptwPrefetch(other.ptwPrefetch),
+          _paddr(other._paddr), _size(other._size),
           _byteEnable(other._byteEnable),
           _requestorId(other._requestorId),
           _flags(other._flags),
@@ -708,6 +732,13 @@ class Request
             AtomicOpFunctorPtr amo_op=nullptr)
     {
         scalarReadGolden.reset();
+        revelator.reset();
+        revelatorUse.reset();
+        translationStartedAt = translationLeafMissAt = MaxTick;
+        translationLatencyEpoch = translationMissLatencyEpoch = 0;
+        translationMissNonleaf = revelatorEligible = revelatorBoundMiss =
+            revelatorGroupAssigned = translationWalkAttached = ptwPrefetch =
+                false;
         _vaddr = vaddr;
         _size = size;
         _requestorId = id;

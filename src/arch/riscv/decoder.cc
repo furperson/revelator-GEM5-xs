@@ -57,8 +57,26 @@ Decoder::moreBytes(const PCStateBase &pc, Addr fetchPC)
     DPRINTF(Decode, "Requesting bytes 0x%08x from address %#x\n", inst,
         fetchPC);
 
-    // We assume fetchPC is always the actual instruction address,
-    // so we can directly work with the instruction
+    // O3 supplies bytes starting at the instruction. SimpleCPU fetches
+    // aligned words, so a 32-bit instruction at PC+2 can span two fetches.
+    constexpr unsigned half_bits = sizeof(machInst) * 4;
+    const Addr inst_pc = pc.instAddr();
+    if (fetchPC != inst_pc) {
+        const Addr aligned_pc = inst_pc & pcMask();
+        assert(inst_pc - aligned_pc == sizeof(machInst) / 2);
+        if (fetchPC == aligned_pc) {
+            inst >>= half_bits;
+            if (!compressed(inst)) {
+                emi.instBits = inst;
+                instDone = false;
+                outOfBytes = true;
+                return;
+            }
+        } else {
+            assert(fetchPC == aligned_pc + sizeof(machInst));
+            inst = (inst << half_bits) | emi.instBits;
+        }
+    }
     emi.instBits = inst;
 
     // For compressed instruction, we only need the lower 16 bits

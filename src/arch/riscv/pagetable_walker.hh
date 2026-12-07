@@ -41,6 +41,7 @@
 
 #include <array>
 #include <deque>
+#include <initializer_list>
 #include <vector>
 
 #include "arch/generic/mmu.hh"
@@ -48,6 +49,7 @@
 #include "arch/riscv/pma_checker.hh"
 #include "arch/riscv/pmp.hh"
 #include "arch/riscv/tlb.hh"
+#include "arch/riscv/revelator.hh"
 #include "base/statistics.hh"
 #include "base/types.hh"
 #include "mem/packet.hh"
@@ -61,9 +63,18 @@ namespace gem5
 {
 
 class ThreadContext;
+class RevelatorBandwidthMonitor;
+struct RevelatorGroupUse;
 
 namespace RiscvISA
 {
+    enum class RevelatorFilterMode
+    {
+        FixedBudget,
+        Dynamic,
+        AccuracyOnly,
+    };
+
     class Walker : public ClockedObject
     {
       protected:
@@ -84,6 +95,67 @@ namespace RiscvISA
 
         friend class WalkerPort;
         WalkerPort port;
+        class RevelatorPort : public RequestPort
+        {
+          public:
+            RevelatorPort(const std::string &name, Walker &walker)
+                : RequestPort(name), walker(walker)
+            {}
+
+          protected:
+            bool recvTimingResp(PacketPtr pkt) override;
+            void recvReqRetry() override;
+
+          private:
+            Walker &walker;
+        } revelatorPort;
+
+        class WalkerState;
+
+        struct RevelatorRecord
+        {
+            RevelatorCandidate candidate;
+            std::shared_ptr<RevelatorSpeculation> token;
+            bool pending = false;
+            bool arrived = false;
+            bool authorized = false;
+            bool addressMeasured = false;
+            bool lineMatch = false;
+        };
+
+        // A resolved entry can outlive its demand WalkerState while a
+        // speculative response is still outstanding.
+        struct RevelatorWalk
+        {
+            uint64_t id = 0;
+            uint64_t decisionId = 0;
+            uint64_t generation = 0;
+            ThreadContext *tc = nullptr;
+            RequestPtr req;
+            BaseMMU::Mode mode = BaseMMU::Read;
+            TLB::TranslationContext context;
+            BaseMMU::Translation *translation = nullptr;
+            WalkerState *owner = nullptr;
+            Tick missedAt = 0;
+            Tick hashReady = MaxTick;
+            unsigned nextCandidate = 0;
+            bool ptwStarted = false;
+            bool queued = false;
+            bool leafRequested = false;
+            Addr measuredLeafPte = 0;
+            Tick firstPtwReadAt = MaxTick;
+            std::shared_ptr<RevelatorGroupUse> groupUse;
+            std::array<bool, 3> issuedKinds{};
+            std::array<bool, 3> exactKinds{};
+            std::array<bool, 3> lineKinds{};
+            unsigned issuedData = 0;
+            std::array<RevelatorRecord, 4> records;
+            unsigned count = 0;
+            unsigned pending = 0;
+            bool resolved = false;
+            Addr leafPte = 0;
+            Addr leafLine = 0;
+        };
 
         // State to track each walk of the page table
         class WalkerState
@@ -129,6 +201,27 @@ namespace RiscvISA
 
                 void markSquash() { squashed = true; }
             };
+
+            RevelatorWalk *revelator = nullptr;
+            // Accuracy-only learning is independent of journal ownership so
+            // an overflowed walk can still train the tier mask.
+            RevelatorContext revelatorTrainingContext;
+            uint64_t revelatorTrainingEpoch = 0;
+            bool revelatorTrainingEligible = false;
+            bool revelatorTrainingCounted = false;
+            bool revelatorLeafReady = false;
+            Tick walkStartedAt = MaxTick;
+            Tick firstReadAt = MaxTick;
+            uint64_t walkLatencyEpoch = 0;
+            bool measureMissAdmission = false;
+            bool hasEligibleGroup = false;
+            bool walkFromNonleaf = false;
+            void finishWalkLatency(unsigned outcome);
+            void attachRevelatorGroup(const RequestPtr &req);
+            void authorizeRevelatorPte(PacketPtr pkt);
+            void finishRevelator(Fault fault, bool squashed);
+            void finishNativeRequestors();
+
 
 
             std::list<RequestorState> requestors;
@@ -313,6 +406,18 @@ namespace RiscvISA
         // State for functional accesses (only need one of these per walker)
         WalkerState funcState;
 
+        // A histogram and exact sum for each mutually exclusive sample class.
+        struct LatencyStats : public statistics::Group
+        {
+            LatencyStats(statistics::Group *parent, const char *name,
+                         std::initializer_list<const char *> classes);
+            void sample(unsigned index, Tick ticks);
+
+            statistics::Vector count;
+            statistics::Vector sum;
+            std::vector<std::unique_ptr<statistics::Histogram>> histogram;
+        };
+
         /**
          * PTW memory-side statistics. These counters intentionally track only
          * the requests that leave the walker and the time window during which
@@ -325,16 +430,142 @@ namespace RiscvISA
             statistics::Scalar ptwMemCount;
             statistics::Scalar ptwMemCycle;
             statistics::Formula ptwAvgMemLatency;
+            statistics::Scalar revelatorEligibleMisses;
+            statistics::Scalar revelatorIssuedData;
+            statistics::Scalar revelatorIssuedPt;
+            statistics::Scalar revelatorSkips;
+            statistics::Scalar revelatorFullMatches;
+            statistics::Scalar revelatorLineMatches;
+            statistics::Scalar revelatorCancellations;
+            statistics::Scalar revelatorInvalidations;
+            statistics::Scalar revelatorJournalOverflow;
+            statistics::Scalar revelatorFaults;
+            statistics::Scalar revelatorNoContext;
+            statistics::Scalar revelatorDuplicateCandidates;
+            statistics::Scalar revelatorResponseErrors;
+            statistics::Scalar revelatorPeerSupplied;
+            statistics::Scalar revelatorEarlyMatches;
+            statistics::Scalar revelatorLateMatches;
+            statistics::Scalar revelatorBeforePtw;
+            statistics::Scalar revelatorMissToPtwCycles;
+            statistics::Scalar revelatorMissToIssueCycles;
+            statistics::Scalar revelatorAbortedBeforeIssue;
+            statistics::Scalar revelatorLeafAlreadyRequested;
+            statistics::Scalar revelatorPlacementWindows;
+            statistics::Scalar revelatorPlacementEmpty;
+            statistics::Scalar revelatorPlacementPartial;
+            statistics::Scalar revelatorPlacementSamples;
+            statistics::Scalar revelatorPlacementTier1;
+            statistics::Scalar revelatorPlacementTier2;
+            statistics::Scalar revelatorPlacementTier3;
+            statistics::Scalar revelatorPlacementRegressions;
+            statistics::Scalar revelatorDecisions;
+            statistics::Scalar revelatorDecisionMaskedTiers;
+            statistics::Scalar revelatorDecisionBudget;
+            statistics::Scalar revelatorDecisionPlannedData;
+            statistics::Scalar revelatorDataSuppressedByPlacement;
+            statistics::Scalar revelatorDataSuppressedByBandwidth;
+            statistics::Scalar revelatorAccuracyCompletions;
+            statistics::Scalar revelatorAccuracyEpochs;
+            statistics::Scalar revelatorAccuracyTested1;
+            statistics::Scalar revelatorAccuracyTested2;
+            statistics::Scalar revelatorAccuracyTested3;
+            statistics::Scalar revelatorAccuracyTier1;
+            statistics::Scalar revelatorAccuracyTier2;
+            statistics::Scalar revelatorAccuracyTier3;
+            statistics::Scalar revelatorAccuracyMaskedTiers;
+            statistics::Scalar revelatorEligibleGroups;
+            statistics::Scalar revelatorEligibleBoundGroups;
+            statistics::Scalar revelatorEligibleReadGroups;
+            statistics::Scalar revelatorEligibleBoundReadGroups;
+            statistics::Scalar revelatorJoinedWalk;
+            statistics::Scalar revelatorMissWithoutWalk;
+            statistics::Scalar revelatorMissRelookupHit;
+            statistics::Scalar revelatorStaleWalks;
+            statistics::Vector revelatorDecisionsWithIssue;
+            statistics::Vector revelatorGroupsExactMatch;
+            statistics::Vector revelatorGroupsLineMatch;
+            statistics::Vector revelatorGroupsReused;
+            statistics::Vector revelatorIssuedGroupsNoPtw;
+            statistics::Vector revelatorCandidatesEvaluable;
+            statistics::Vector revelatorCandidatesExactMatch;
+            statistics::Vector revelatorCandidatesLineMatch;
+            statistics::Vector revelatorAuthorized;
+            statistics::Vector revelatorAckFilled;
+            statistics::Vector revelatorAckError;
+            statistics::Vector revelatorAckPeer;
+            statistics::Vector revelatorCandidateSkips;
+            statistics::Scalar revelatorJournalAdmissionAttempts;
+            statistics::Scalar revelatorJournalAdmitted;
+            statistics::Scalar revelatorJournalReleased;
+            statistics::Scalar revelatorJournalOpenStart;
+            statistics::Scalar revelatorJournalOpenEnd;
+            statistics::Scalar revelatorJournalPeak;
+            statistics::Scalar revelatorJournalOccupancyTicks;
+            statistics::Scalar revelatorJournalLifetimeTicks;
+            statistics::Vector revelatorPendingStart;
+            statistics::Vector revelatorPendingEnd;
+            statistics::Scalar revelatorReadDecisions;
+            statistics::Vector revelatorReadBudget;
+            statistics::Vector revelatorReadMaskedTiers;
+            statistics::Vector revelatorReadPlannedDegree;
+            statistics::Vector revelatorReadIssuedDegree;
+            statistics::Scalar revelatorPtwStartedGroups;
+            statistics::Scalar demandTranslationStarts;
+            statistics::Scalar demandL2MissStarts;
+            statistics::Scalar ptwWalkStarts;
+            statistics::Scalar ptwPacketServiceStarts;
+            statistics::Scalar latencyCohortStartTick;
+            statistics::Scalar latencyCohortEndTick;
+            statistics::Scalar revelatorProvisionalMisses;
+            statistics::Scalar demandTranslationPreEpochCompletions;
+            statistics::Scalar ptwWalkPreEpochCompletions;
+            statistics::Scalar ptwReadPreEpochCompletions;
+            LatencyStats demandTranslationLatencyTicks;
+            LatencyStats demandL2MissToFinishTicks;
+            LatencyStats ptwWalkLatencyTicks;
+            LatencyStats ptwMissToAdmissionTicks;
+            LatencyStats ptwAdmissionToFirstReadTicks;
+            LatencyStats ptwFirstReadToFinishTicks;
+            LatencyStats ptwReadLatencyTicks;
         } stats;
 
         struct WalkerSenderState : public Packet::SenderState
         {
-            WalkerState * senderWalk;
-            WalkerSenderState(WalkerState * _senderWalk) :
-                senderWalk(_senderWalk) {}
+            WalkerState *senderWalk;
+            Tick sentAt = 0;
+            uint64_t latencyEpoch = 0;
+            unsigned packetClass = 0;
+            explicit WalkerSenderState(WalkerState *state)
+                : senderWalk(state)
+            {}
+        };
+
+        struct RevelatorSenderState : public Packet::SenderState
+        {
+            RevelatorWalk &walk;
+            const unsigned candidate;
+            RevelatorSenderState(RevelatorWalk &walk, unsigned candidate)
+                : walk(walk), candidate(candidate)
+            {}
         };
 
       public:
+        bool revelatorEnabled() const { return enableRevelator; }
+        bool revelatorStateEmpty() const { return revelatorActiveWalks == 0; }
+        void beginTimingTranslation(const RequestPtr &req);
+        void markTranslationLeafMiss(const RequestPtr &req, bool nonleaf);
+        void finishTimingTranslation(Fault fault, const RequestPtr &req,
+                                     ThreadContext *tc, BaseMMU::Mode mode,
+                                     BaseMMU::Translation *translation);
+        void observeRevelatorMiss(ThreadContext *tc,
+                                  BaseMMU::Translation *translation,
+                                  const RequestPtr &req, BaseMMU::Mode mode);
+        void abandonRevelatorMiss(const RequestPtr &req);
+        void invalidateRevelator();
+        /** Publish a committed BIND/REFRESH counter snapshot to the filter. */
+        void revelatorPublish(const RevelatorContext &context, bool bind);
+
         // Kick off the state machine.
         Fault start(Addr ppn, ThreadContext *_tc,
                     BaseMMU::Translation *translation, const RequestPtr &req,
@@ -393,6 +624,77 @@ namespace RiscvISA
         /** Number of PTW memory requests currently in flight. */
         unsigned outstandingPtwMemReqs;
 
+        const bool enableRevelator;
+        const bool revelatorMissTime;
+        const Cycles revelatorHashLatency;
+        const unsigned revelatorIssueWidth;
+        const bool revelatorPredictPt;
+        const Addr revelatorRamBase;
+        const Addr revelatorRamEnd;
+        const unsigned revelatorPageShift;
+        const unsigned revelatorLineSize;
+        const unsigned revelatorDataTiers;
+        const unsigned revelatorDataBudget;
+        const unsigned revelatorPlacementThreshold;
+        const unsigned revelatorWindowSize;
+        const RevelatorFilterMode revelatorFilterMode;
+        const bool revelatorPredictData;
+        const unsigned revelatorAccuracyMinMatches;
+        RevelatorBandwidthMonitor *const revelatorBandwidth;
+        RevelatorPlacementWindow revelatorPlacement;
+        RevelatorAccuracyWindow revelatorAccuracy;
+        const RequestorID revelatorRequestorId;
+        const AddrRangeList revelatorRamRanges;
+        const AddrRangeList revelatorRomRanges;
+        std::vector<RevelatorWalk> revelatorJournal;
+        uint64_t nextRevelatorWalkId = 0;
+        uint64_t nextRevelatorDecisionId = 0;
+        unsigned revelatorActiveWalks = 0;
+        std::array<unsigned, 3> revelatorPending{};
+        Tick revelatorJournalUpdatedAt = 0;
+        Tick statsEpochStart = 0;
+        Tick latencyCohortEnd = MaxTick;
+        uint64_t latencyEpoch = 1;
+        uint64_t activeLatencyEpoch() const
+        {
+            return latencyCohortEnd == MaxTick ? latencyEpoch : 0;
+        }
+        void countEligibleGroup(const RequestPtr &req, BaseMMU::Mode mode);
+        bool demandPortBlocked = false;
+        bool revelatorPortBlocked = false;
+        std::shared_ptr<RevelatorEpoch> revelatorEpoch;
+        unsigned revelatorIssueCursor = 0;
+        EventFunctionWrapper revelatorIssueEvent{
+            [this] { serviceRevelator(); }, name() + ".revelatorIssue"};
+
+        RevelatorWalk *findRevelator(const RequestPtr &req);
+        bool revelatorActiveWalk(ThreadContext *tc, const RequestPtr &req,
+                                 BaseMMU::Mode mode,
+                                 const TLB::TranslationContext &context) const;
+        void startRevelatorPtw(WalkerState &state);
+        void serviceRevelator();
+        void wakeRevelator(Tick when);
+        void issueRevelator(RevelatorWalk &walk, unsigned index);
+        void measureRevelatorAddress(RevelatorWalk &walk, bool table,
+                                      Addr actual);
+        void updateRevelatorJournalStats();
+        void resolveRevelator(RevelatorWalk &walk, const char *reason,
+                              bool usable, Addr data = 0);
+        bool safeRevelatorLine(Addr line, PrivilegeMode mode) const;
+
+        bool revelatorContextValid(const RevelatorWalk &walk);
+        bool revelatorTrainingSample(ThreadContext *tc, const RequestPtr &req,
+                                     BaseMMU::Mode mode,
+                                     RevelatorContext &out) const;
+        unsigned revelatorIssueMask(const RevelatorContext &context,
+                                    std::array<bool, 3> &mask,
+                                    unsigned &budget, bool &estimateValid);
+        void observeRevelatorAccuracy(WalkerState &state,
+                                      WalkerState::RequestorState *authority);
+        DrainState drain() override;
+        void releaseRevelator(RevelatorWalk &walk);
+        void recvRevelator(PacketPtr pkt, RevelatorSenderState &sender);
+
         void updatePtwMemCycleStats();
         bool ptwLevelAvailable(WalkerState *state, int level) const;
         bool reservePtwLevel(WalkerState *state, int level);
@@ -426,7 +728,7 @@ namespace RiscvISA
         // Functions for dealing with packets.
         bool recvTimingResp(PacketPtr pkt);
         void recvReqRetry();
-        bool sendTiming(WalkerState * sendingState, PacketPtr pkt);
+        bool sendTiming(WalkerState *sendingState, PacketPtr pkt);
         bool usePtwLevelLimitForStart(bool from_forward_pre_req,
                                       bool from_back_pre_req,
                                       bool is_prefetch) const;
@@ -456,8 +758,21 @@ namespace RiscvISA
 
         using Params = RiscvPagetableWalkerParams;
 
+        static RevelatorFilterMode
+        parseFilterMode(const std::string &mode)
+        {
+            if (mode == "fixed-budget")
+                return RevelatorFilterMode::FixedBudget;
+            if (mode == "dynamic")
+                return RevelatorFilterMode::Dynamic;
+            if (mode == "accuracy-only")
+                return RevelatorFilterMode::AccuracyOnly;
+            panic("Unknown Revelator filter mode '%s'", mode);
+        }
+
         Walker(const Params &params) :
             ClockedObject(params), port(name() + ".port", this),
+            revelatorPort(name() + ".revelator_port", *this),
             funcState(this, NULL, NULL, true), stats(this), tlb(NULL),
             sys(params.system),
             pma(params.pma_checker),
@@ -482,8 +797,52 @@ namespace RiscvISA
             ptwMissQueueHeadRequeued(false),
             lastPtwMemCycleTick(0),
             outstandingPtwMemReqs(0),
+            enableRevelator(params.enable_revelator),
+            revelatorMissTime(params.revelator_trigger == "miss-time"),
+            revelatorHashLatency(params.revelator_hash_latency),
+            revelatorIssueWidth(params.revelator_issue_width),
+            revelatorPredictPt(params.revelator_predict_pt),
+            revelatorRamBase(params.revelator_ram_base),
+            revelatorRamEnd(params.revelator_ram_end),
+            revelatorPageShift(params.revelator_page_shift),
+            revelatorLineSize(params.revelator_line_size),
+            revelatorDataTiers(params.revelator_tiers),
+            revelatorDataBudget(params.revelator_bandwidth_budget),
+            revelatorPlacementThreshold(params.revelator_placement_threshold),
+            revelatorWindowSize(params.revelator_window_size),
+            revelatorFilterMode(parseFilterMode(params.revelator_filter_mode)),
+            revelatorPredictData(params.revelator_predict_data),
+            revelatorAccuracyMinMatches(
+                params.revelator_accuracy_min_matches),
+            revelatorBandwidth(params.revelator_bandwidth_monitor),
+            revelatorRequestorId(enableRevelator ?
+                sys->getRequestorId(this, "revelator") : requestorId),
+            revelatorRamRanges(enableRevelator ?
+                sys->getPhysMem().getConfAddrRanges() : AddrRangeList{}),
+            revelatorRomRanges(enableRevelator ?
+                sys->getShadowRomRanges() : AddrRangeList{}),
+            revelatorJournal(enableRevelator ? params.revelator_journal_size : 0),
+            revelatorEpoch(enableRevelator ? std::make_shared<RevelatorEpoch>()
+                                           : nullptr),
             doL2TLBHitEvent([this]{dol2TLBHit();},name())
         {
+            panic_if(enableRevelator &&
+                     (revelatorHashLatency == Cycles(0) ||
+                      revelatorIssueWidth == 0 ||
+                      (!revelatorMissTime &&
+                       params.revelator_trigger != "walk-start")),
+                     "Invalid Revelator hash pipeline configuration");
+            panic_if(enableRevelator &&
+                     revelatorFilterMode == RevelatorFilterMode::Dynamic &&
+                     !revelatorBandwidth,
+                     "Dynamic Revelator filter requires a bandwidth monitor");
+            panic_if(enableRevelator && revelatorWindowSize == 0,
+                     "Revelator placement window must be nonzero");
+            panic_if(enableRevelator &&
+                     revelatorFilterMode == RevelatorFilterMode::AccuracyOnly &&
+                     revelatorAccuracyMinMatches >
+                         RevelatorAccuracyWindow::EpochSize,
+                     "Revelator accuracy threshold exceeds its epoch");
         }
     };
 

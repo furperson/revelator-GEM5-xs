@@ -110,6 +110,7 @@ init_drain(py::module_ &m_native)
         .def("resume", &DrainManager::resume)
         .def("preCheckpointRestore", &DrainManager::preCheckpointRestore)
         .def("isDrained", &DrainManager::isDrained)
+        .def("isDrainedExcept", &DrainManager::isDrainedExcept)
         .def("state", &DrainManager::state)
         .def("signalDrainDone", &DrainManager::signalDrainDone)
         .def_static("instance", &DrainManager::instance,

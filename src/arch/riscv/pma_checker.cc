@@ -37,6 +37,8 @@
 
 #include "arch/riscv/pma_checker.hh"
 
+#include <limits>
+
 #include "base/addr_range.hh"
 #include "base/types.hh"
 #include "mem/packet.hh"
@@ -59,6 +61,25 @@ PMAChecker::check(const RequestPtr &req)
     if (isUncacheable(req->getPaddr(), req->getSize())) {
         req->setFlags(Request::UNCACHEABLE | Request::STRICT_ORDER);
     }
+}
+
+bool
+PMAChecker::allowRevelatorRead(Addr line, unsigned size) const
+{
+    if (!size || size > std::numeric_limits<Addr>::max() - line)
+        return false;
+    const Addr end = line + size;
+    for (const auto &range : uncacheable) {
+        if (!range.valid())
+            return false;
+        // Conservatively reject overlapping interleaved ranges too, without
+        // calling intersects(), which cannot handle arbitrary interleaving.
+        if (range.start() < range.end() &&
+            line < range.end() && end > range.start()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool

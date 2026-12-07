@@ -242,9 +242,6 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
     faultNum.insert(RiscvISA::ExceptionCode::INST_G_PAGE);
     faultNum.insert(RiscvISA::ExceptionCode::LOAD_G_PAGE);
     faultNum.insert(RiscvISA::ExceptionCode::STORE_G_PAGE);
-
-    cpu->schedule(stuckCheckEvent,
-                   cpu->clockEdge(Cycles(40000)));
 }
 
 std::string Commit::name() const { return cpu->name() + ".commit"; }
@@ -591,8 +588,12 @@ Commit::startupStage()
     rob->setActiveThreads(activeThreads);
     rob->resetEntries();
 
+    // Startup runs after a native checkpoint has restored the clock.
+    cpu->schedule(stuckCheckEvent, cpu->clockEdge(Cycles(40000)));
+
     // Broadcast the number of free entries.
     for (ThreadID tid = 0; tid < numThreads; tid++) {
+        lastCommitCycle[tid] = cpu->curCycle();
         toIEW->commitInfo[tid].usedROB = true;
         toIEW->commitInfo[tid].emptyROB = true;
     }

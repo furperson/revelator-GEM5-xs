@@ -4,6 +4,7 @@ import sys
 
 import m5
 from m5.defines import buildEnv
+from m5.ext.pyfdt.pyfdt import FdtBlobParse, FdtPropertyWords as ParsedFdtWords
 from m5.objects import *
 from m5.util import addToPath, fatal, warn
 from m5.util.fdthelper import *
@@ -151,7 +152,8 @@ def resolve_linux_cmdline(args: argparse.Namespace, default_cmdline: str) -> str
     return default_cmdline
 
 
-def generate_xiangshan_dtb(system, *, cmdline: str, outdir: str = None) -> str:
+def generate_xiangshan_dtb(system, *, cmdline: str, outdir: str = None,
+                           revelator: bool = False) -> str:
     if outdir is None:
         outdir = m5.options.outdir
     dtb_path = os.path.join(outdir, "device.dtb")
@@ -162,6 +164,8 @@ def generate_xiangshan_dtb(system, *, cmdline: str, outdir: str = None) -> str:
     root.append(state.sizeCellsProperty())
     root.appendCompatible(["freechips,rocketchip-unknown-soc"])
     root.append(FdtPropertyStrings("model", "xiangshan-raw-linux"))
+    if revelator:
+        root.append(FdtPropertyWords("revelator,abi-version", [1]))
 
     chosen = FdtNode("chosen")
     if cmdline:
@@ -190,6 +194,7 @@ def generate_xiangshan_dtb(system, *, cmdline: str, outdir: str = None) -> str:
 
     mmu_type = "riscv,sv48"
     isa_string = "rv64imafdc"
+    isa_extensions = ["i", "m", "a", "f", "d", "c", "zicsr", "zifencei"]
 
     for i, cpu in enumerate(system.cpu):
         node = FdtNode(f"cpu@{i}")
@@ -198,6 +203,8 @@ def generate_xiangshan_dtb(system, *, cmdline: str, outdir: str = None) -> str:
         node.append(FdtPropertyStrings("mmu-type", mmu_type))
         node.append(FdtPropertyStrings("status", "okay"))
         node.append(FdtPropertyStrings("riscv,isa", isa_string))
+        node.append(FdtPropertyStrings("riscv,isa-base", "rv64i"))
+        node.append(FdtPropertyStrings("riscv,isa-extensions", isa_extensions))
         freq = int(cpu.clk_domain.unproxy(cpu).clock[0].frequency)
         node.append(FdtPropertyWords("clock-frequency", freq))
         node.appendCompatible(["riscv"])
@@ -284,17 +291,36 @@ def generate_xiangshan_dtb(system, *, cmdline: str, outdir: str = None) -> str:
     return dtb_path
 
 
+def _check_revelator_dtb(dtb_path, enabled):
+    prop = "revelator,abi-version"
+    with open(dtb_path, "rb") as blob:
+        root = FdtBlobParse(blob).to_fdt().get_rootnode()
+    try:
+        abi = root[root.index(prop)]
+    except ValueError:
+        if enabled:
+            fatal(f"{dtb_path}: --enable-revelator requires /{prop} = <1>")
+    else:
+        if not enabled:
+            fatal(f"{dtb_path}: /{prop} present with Revelator disabled")
+        if not isinstance(abi, ParsedFdtWords) or list(abi) != [1]:
+            fatal(f"{dtb_path}: Revelator requires /{prop} = <1>")
+
+
 def configure_xiangshan_linux_workload(system, args: argparse.Namespace,
                                        default_cmdline: str = "console=ttyS0 earlycon=sbi loglevel=7") -> None:
     cmdline = resolve_linux_cmdline(args, default_cmdline)
     if hasattr(system.workload, "command_line"):
         system.workload.command_line = cmdline
     system.workload.dtb_addr = 0x87e00000
+    enabled = getattr(args, "enable_revelator", False)
 
     if getattr(args, "dtb_filename", None):
         dtb_path = args.dtb_filename
+        _check_revelator_dtb(dtb_path, enabled)
     else:
-        dtb_path = generate_xiangshan_dtb(system, cmdline=cmdline)
+        dtb_path = generate_xiangshan_dtb(system, cmdline=cmdline,
+                                         revelator=enabled)
     system.workload.dtb_filename = dtb_path
 
 
@@ -426,6 +452,26 @@ def config_difftest(cpu_list, args, sys):
             cpu_list[0].enable_difftest = True
             cpu_list[0].difftest_ref_so = args.difftest_ref_so
 
+def configure_revelator_walker(cpu, args):
+    if not getattr(args, "enable_revelator", False):
+        return
+    walker = cpu.mmu.dtb.walker
+    walker.enable_revelator = True
+    walker.revelator_predict_pt = not args.revelator_data_only
+    walker.revelator_tiers = args.revelator_tiers
+    walker.revelator_bandwidth_budget = args.revelator_bandwidth_budget
+    walker.revelator_placement_threshold = args.revelator_placement_threshold
+    walker.revelator_window_size = args.revelator_window_size
+    walker.revelator_journal_size = args.revelator_journal_size
+    walker.revelator_trigger = args.revelator_trigger
+    walker.revelator_hash_latency = args.revelator_hash_latency
+    walker.revelator_issue_width = args.revelator_issue_width
+    walker.revelator_filter_mode = args.revelator_filter_mode
+    walker.revelator_predict_data = args.revelator_predict_data
+    walker.revelator_accuracy_min_matches = \
+        args.revelator_accuracy_min_matches
+
+
 def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
     np = args.num_cpus
     # Set the cache line size for the entire system
@@ -457,6 +503,7 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
         if args.smt:
             cpu.numThreads = 2
         cpu.enableSpMT = args.enable_spmt
+        configure_revelator_walker(cpu, args)
         if args.enable_spmt:
             assert args.smt, "--enable-spmt requires --smt to be enabled"
             cpu.smtPregPolicy = 'Partitioned'
@@ -669,6 +716,22 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
         CacheConfig.config_cache(args, test_sys)
 
         MemConfig.config_mem(args, test_sys)
+
+        if (getattr(args, "enable_revelator", False) and
+                args.revelator_filter_mode == "dynamic"):
+            if not hasattr(test_sys, "mem_ctrls"):
+                fatal("dynamic Revelator requires memory controllers")
+            test_sys.revelator_bandwidth = RevelatorBandwidthMonitor(
+                clk_domain=test_sys.cpu_clk_domain,
+                mem_ctrls=test_sys.mem_ctrls,
+                period=args.revelator_bw_period,
+                capacity=args.revelator_bw_capacity,
+                low_percent=args.revelator_bw_low,
+                high_percent=args.revelator_bw_high,
+                max_degree=args.revelator_tiers)
+            for cpu in test_sys.cpu:
+                cpu.mmu.dtb.walker.revelator_bandwidth_monitor = \
+                    test_sys.revelator_bandwidth
 
         # Align trace address mapping window to physical memory size (classic cache path)
         if hasattr(args, 'enable_trace_mode') and args.enable_trace_mode:
@@ -916,7 +979,7 @@ def build_xiangshan_system(args):
     return _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby)
 
 
-def xiangshan_system_init(*, smt=False):
+def xiangshan_system_init(*, smt=False, enable_revelator_option=False):
     _warn_if_deprecated_xiangshan_entrypoint()
     # Add args
     parser = argparse.ArgumentParser()
@@ -924,6 +987,54 @@ def xiangshan_system_init(*, smt=False):
     parser.set_defaults(smt=smt)
     Options.addXiangshanFSOptions(parser)
     Options.addXiangshanTraceOptions(parser)
+    if enable_revelator_option:
+        parser.add_argument("--dtb-filename",
+                            help="DTB supplied to the KMH V2 Linux workload")
+        parser.add_argument("--linux-checkpoint",
+                            help="Restore a native gem5 Linux checkpoint")
+        parser.add_argument(
+            "--enable-revelator", action="store_true", default=False,
+            help="Enable Revelator speculative walker requests (kmhv2)",
+        )
+        parser.add_argument("--revelator-data-only", action="store_true",
+                            help="Disable final-level PTE predictions")
+        parser.add_argument("--revelator-tiers", type=int, choices=range(1, 4),
+                            default=3, help="Data candidate tiers to consider")
+        parser.add_argument("--revelator-bandwidth-budget", type=int,
+                            choices=range(4), default=3,
+                            help="Maximum data requests per eligible miss")
+        parser.add_argument("--revelator-placement-threshold", type=int,
+                            default=0, help="Minimum placement rate in percent")
+        parser.add_argument("--revelator-window-size", type=int, default=64,
+                            help="Minimum allocation samples for tier filtering")
+        parser.add_argument("--revelator-journal-size", type=int, default=64,
+                            help="Maximum concurrent speculative walks")
+        parser.add_argument("--revelator-trigger", choices=("miss-time", "walk-start"),
+                            default="miss-time", help="When to start candidate hashing")
+        parser.add_argument("--revelator-hash-latency", type=int, default=2,
+                            help="Revelator hash latency in CPU cycles")
+        parser.add_argument("--revelator-issue-width", type=int, default=1,
+                            help="Maximum Revelator candidates per CPU cycle")
+        parser.add_argument("--revelator-filter-mode",
+                            choices=("fixed-budget", "dynamic",
+                                     "accuracy-only"),
+                            default="fixed-budget",
+                            help="Revelator data-filter mode")
+        parser.add_argument("--revelator-pte-only", action="store_false",
+                            dest="revelator_predict_data", default=True,
+                            help="Issue only final-PTE candidates")
+        parser.add_argument("--revelator-accuracy-min-matches", type=int,
+                            default=64,
+                            help="Matches per 256 completions in accuracy-only")
+        parser.add_argument("--revelator-bw-period", type=int, default=256,
+                            help="Bandwidth monitor period in CPU cycles")
+        parser.add_argument("--revelator-bw-capacity", type=int, default=8,
+                            help="Reference accepted bytes per CPU cycle")
+        parser.add_argument("--revelator-bw-low", type=int, default=40,
+                            help="Lower utilization threshold in percent")
+        parser.add_argument("--revelator-bw-high", type=int, default=75,
+                            help="Upper utilization threshold in percent")
+    parser.set_defaults(enable_revelator=False)
     parser.add_argument(
         "--enable-value-prediction",
         action="store_true",
@@ -1226,6 +1337,13 @@ def xiangshan_system_init(*, smt=False):
     if '--ruby' in sys.argv:
         Ruby.define_options(parser)
     args = parser.parse_args()
+
+    if args.enable_revelator:
+        if args.revelator_hash_latency <= 0 or args.revelator_issue_width <= 0:
+            parser.error("Revelator hash latency and issue width must be positive")
+        # The sliced L2 cannot own isolated Revelator fills. The atomic
+        # checkpoint config does not instantiate caches or bind this port.
+        args.classic_l2 = True
 
     if args.enable_dip is None:
         args.enable_dip = not args.smt

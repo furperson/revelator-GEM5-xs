@@ -456,6 +456,9 @@ Cache::recvTimingReq(PacketPtr pkt)
 {
     DPRINTF(CacheTags, "%s tags:\n%s\n", __func__, tags->print());
 
+    if (accessRevelator(pkt))
+        return;
+
     promoteWholeLineWrites(pkt);
 
     if (pkt->cacheResponding()) {
@@ -586,7 +589,8 @@ Cache::createMissPacket(PacketPtr cpu_pkt, CacheBlk *blk,
         // * this cache is mostly exclusive and will not fill (since
         //   it does not fill it will have to writeback the dirty data
         //   immediately which generates uneccesary writebacks).
-        bool force_clean_rsp = isReadOnly || clusivity == enums::mostly_excl;
+        bool force_clean_rsp = cpu_pkt->req->revelator ||
+            isReadOnly || clusivity == enums::mostly_excl;
         cmd = needsWritable ? MemCmd::ReadExReq :
             (force_clean_rsp ? MemCmd::ReadCleanReq : MemCmd::ReadSharedReq);
     }
@@ -596,7 +600,7 @@ Cache::createMissPacket(PacketPtr cpu_pkt, CacheBlk *blk,
     // if there are upstream caches that have already marked the
     // packet as having sharers (not passing writable), pass that info
     // downstream
-    if (cpu_pkt->hasSharers() && !needsWritable) {
+    if ((cpu_pkt->hasSharers() || cpu_pkt->req->revelator) && !needsWritable) {
         // note that cpu_pkt may have spent a considerable time in the
         // MSHR queue and that the information could possibly be out
         // of date, however, there is no harm in conservatively
@@ -709,6 +713,7 @@ Cache::handleAtomicReqMiss(PacketPtr pkt, CacheBlk *&blk,
 Tick
 Cache::recvAtomic(PacketPtr pkt)
 {
+    snoopRevelator(pkt);
     promoteWholeLineWrites(pkt);
 
     // follow the same flow as in recvTimingReq, and check if a cache
@@ -1015,7 +1020,8 @@ Cache::serviceMSHRTargets(MSHR *mshr, const PacketPtr pkt, CacheBlk *blk)
     }
 
     if (!mshr->hasLockedRMWReadTarget()) {
-        maintainClusivity(targets.hasFromCache, blk);
+        if (!pkt->req->revelator)
+            maintainClusivity(targets.hasFromCache, blk);
 
         if (blk && blk->isValid()) {
             // an invalidate response stemming from a write line request
@@ -1088,8 +1094,8 @@ Cache::evictBlock(CacheBlk *blk)
 PacketPtr
 Cache::cleanEvictBlk(CacheBlk *blk)
 {
-    assert(!writebackClean);
     assert(blk && blk->isValid() && !blk->isSet(CacheBlk::DirtyBit));
+    assert(!writebackClean);
 
     // Creating a zero sized write, a message to the snoop filter
     RequestPtr req = std::make_shared<Request>(
@@ -1298,7 +1304,11 @@ Cache::handleSnoop(PacketPtr pkt, CacheBlk *blk, bool is_timing,
         DPRINTF(Cache, "%s: need response: %i, cache responding: %i, deferring mshr: %lx, responding by: %lx\n",
                 __func__, pkt->needsResponse(), pkt->cacheResponding(), (uint64_t)deferring_mshr,
                 (uint64_t)pkt->getCacheRespondingBy());
-        if (pkt->needsResponse() && deferring_mshr && (uint64_t)deferring_mshr == pkt->getCacheRespondingBy()) {
+        // A deferred snoop can be claimed by an upper cache after we
+        // transfer the dirty line to its pending writable request.
+        if (pkt->needsResponse() && !pkt->cacheResponding() &&
+            deferring_mshr &&
+            (uint64_t)deferring_mshr == pkt->getCacheRespondingBy()) {
             respond = true;
             DPRINTF(Cache, "%s: respond because mshr %lx has promised to respond\n", __func__,
                     (uint64_t)deferring_mshr);
@@ -1431,6 +1441,9 @@ Cache::recvTimingSnoopReq(PacketPtr pkt)
     pkt->snoopDelay = std::max<uint32_t>(pkt->snoopDelay,
                                          lookupLatency * clockPeriod());
 
+    if (snoopRevelator(pkt))
+        return;
+
     // Inform request(Prefetch, CleanEvict or Writeback) from below of
     // MSHR hit, set setBlockCached.
     if (mshr && pkt->mustCheckAbove()) {
@@ -1442,7 +1455,9 @@ Cache::recvTimingSnoopReq(PacketPtr pkt)
 
     // Let the MSHR itself track the snoop and decide whether we want
     // to go ahead and do the regular cache snoop
-    if (mshr && mshr->handleSnoop(pkt, order++)) {
+    // Speculative reads never take ownership or provide snoop data.
+    // Forward snoops immediately; the private side slot tracks invalidation.
+    if (mshr && !mshr->isRevelator() && mshr->handleSnoop(pkt, order++)) {
         DPRINTF(Cache, "Deferring snoop on in-service MSHR to blk %#llx (%s)."
                 "mshrs: %s\n", blk_addr, is_secure ? "s" : "ns",
                 mshr->print());
@@ -1534,6 +1549,9 @@ Cache::recvAtomicSnoop(PacketPtr pkt)
     if (!inRange(pkt->getAddr())) {
         return 0;
     }
+
+    if (snoopRevelator(pkt))
+        return lookupLatency * clockPeriod();
 
     CacheBlk *blk = tags->findBlock(pkt->getAddr(), pkt->isSecure());
     uint32_t snoop_delay = handleSnoop(pkt, blk, false, false, false, nullptr);
@@ -1635,6 +1653,7 @@ Cache::sendMSHRQueuePacket(MSHR* mshr)
                 // mshr when all had previously been utilized
                 clearBlocked(Blocked_NoMSHRs);
             }
+            cpuSidePort.retryRevelatorConflict();
 
             // given that no response is expected, delete Request and Packet
             delete tgt_pkt;

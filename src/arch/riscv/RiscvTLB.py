@@ -34,12 +34,16 @@ from m5.proxy import *
 from m5.objects.BaseTLB import BaseTLB
 from m5.objects.ClockedObject import ClockedObject
 
+from m5.SimObject import PyBindMethod
+
 class RiscvPagetableWalker(ClockedObject):
     type = 'RiscvPagetableWalker'
     cxx_class = 'gem5::RiscvISA::Walker'
     cxx_header = 'arch/riscv/pagetable_walker.hh'
 
     port = RequestPort("Port for the hardware table walker")
+    revelator_port = RequestPort("Separate speculative port to Classic L2")
+    cxx_exports = [PyBindMethod("revelatorStateEmpty")]
     system = Param.System(Parent.any, "system object")
     num_squash_per_cycle = Param.Unsigned(4,
             "Number of outstanding walks that can be squashed per cycle")
@@ -60,6 +64,42 @@ class RiscvPagetableWalker(ClockedObject):
     ptw_level3_limit = Param.Unsigned(1, "PTW level-3 parallelism limit")
     ptw_miss_queue_size = Param.Unsigned(40,
             "Number of pending one-stage direct PTW misses")
+    enable_revelator = Param.Bool(False,
+            "Enable Revelator speculative page-table/data-line requests")
+    revelator_trigger = Param.String("miss-time",
+            "Start hashing on final DTLB miss or authoritative walk-start")
+    revelator_hash_latency = Param.Cycles(2,
+            "Cycles from hash admission to first candidate eligibility")
+    revelator_issue_width = Param.Unsigned(1,
+            "Maximum candidate issue attempts per walker per cycle")
+    revelator_predict_pt = Param.Bool(True,
+            "Predict the final-level PTE line alongside data lines")
+    revelator_tiers = Param.Unsigned(3,
+            "Number of Revelator data placement tiers")
+    revelator_ram_base = Param.Addr(0x80000000,
+            "First physical address eligible for Revelator")
+    revelator_ram_end = Param.Addr(0x100000000,
+            "Exclusive end of physical RAM eligible for Revelator")
+    revelator_page_shift = Param.Unsigned(12,
+            "Revelator page shift")
+    revelator_line_size = Param.Unsigned(64,
+            "Revelator cache-line size in bytes")
+    revelator_bandwidth_budget = Param.Unsigned(3,
+            "Maximum speculative data requests per eligible miss")
+    revelator_placement_threshold = Param.Unsigned(0,
+            "Minimum placement rate (percent) for a Revelator tier")
+    revelator_window_size = Param.Unsigned(64,
+            "Minimum allocation samples for tier filtering")
+    revelator_filter_mode = Param.String("fixed-budget",
+            "Revelator filter: fixed-budget, dynamic, or accuracy-only")
+    revelator_predict_data = Param.Bool(True,
+            "Enable data candidate issuance")
+    revelator_accuracy_min_matches = Param.Unsigned(64,
+            "Matches per 256 completions required in accuracy-only mode")
+    revelator_bandwidth_monitor = Param.RevelatorBandwidthMonitor(NULL,
+            "Shared RAM-boundary bandwidth monitor for dynamic mode")
+    revelator_journal_size = Param.Unsigned(64,
+            "Maximum outstanding Revelator speculation journal entries")
 
 class RiscvTLB(BaseTLB):
     type = 'RiscvTLB'

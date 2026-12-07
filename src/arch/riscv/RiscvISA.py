@@ -38,9 +38,12 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+from m5.params import Param
 from m5.objects.BaseISA import BaseISA
 
 class RiscvISA(BaseISA):
     type = 'RiscvISA'
     cxx_class = 'gem5::RiscvISA::ISA'
     cxx_header = "arch/riscv/isa.hh"
+    enable_h = Param.Bool(True, "Advertise the H extension in misa")
+    enable_v = Param.Bool(True, "Advertise the V extension in misa")

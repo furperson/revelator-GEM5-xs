@@ -286,6 +286,28 @@ enum MiscRegIndex
     MISCREG_VSTIMECMP,
     // vstimecmph rv32 only
 
+    // Revelator state is stored in the per-hart ISA misc-register file.
+    // The BIND command copies the guest-visible staging CSRs below into the
+    // bound fields; walkers read only the bound fields through the snapshot
+    // API in arch/riscv/revelator.hh.
+    MISCREG_REVELATOR_CONTROL,
+    MISCREG_REVELATOR_MM_ID,
+    MISCREG_REVELATOR_SECRET,
+    MISCREG_REVELATOR_SATP,
+    MISCREG_REVELATOR_TIER1,
+    MISCREG_REVELATOR_TIER2,
+    MISCREG_REVELATOR_TIER3,
+    MISCREG_REVELATOR_FALLBACK,
+    MISCREG_REVELATOR_ACTIVE,
+    MISCREG_REVELATOR_GENERATION,
+    MISCREG_REVELATOR_BOUND_MM_ID,
+    MISCREG_REVELATOR_BOUND_SECRET,
+    MISCREG_REVELATOR_BOUND_SATP,
+    MISCREG_REVELATOR_BOUND_TIER1,
+    MISCREG_REVELATOR_BOUND_TIER2,
+    MISCREG_REVELATOR_BOUND_TIER3,
+    MISCREG_REVELATOR_BOUND_FALLBACK,
+
     NUM_MISCREGS,
     MISCREG_FFLAGS_EXE = NUM_MISCREGS,
     NUM_MISC_AND_HELPER_REGS
@@ -347,6 +369,16 @@ enum CSRIndex
     CSR_SATP = 0x180,
     CSR_STIMECMP = 0x14D,
     // STIMECMPH rv32 only
+
+    // Revelator S-mode extension (ABI version 1).
+    CSR_REVELATOR_CONTROL = 0x5C0,
+    CSR_REVELATOR_MM_ID = 0x5C1,
+    CSR_REVELATOR_SECRET = 0x5C2,
+    CSR_REVELATOR_SATP = 0x5C3,
+    CSR_REVELATOR_TIER1 = 0x5C4,
+    CSR_REVELATOR_TIER2 = 0x5C5,
+    CSR_REVELATOR_TIER3 = 0x5C6,
+    CSR_REVELATOR_FALLBACK = 0x5C7,
 
     CSR_MVENDORID = 0xF11,
     CSR_MARCHID = 0xF12,
@@ -618,6 +650,15 @@ const std::map<int, CSRMetadata> CSRData = {
     {CSR_SIP, {"sip", MISCREG_IP}},
     {CSR_SATP, {"satp", MISCREG_SATP}},
     {CSR_STIMECMP, {"stimecmp", MISCREG_STIMECMP}},
+
+    {CSR_REVELATOR_CONTROL, {"revelator_control", MISCREG_REVELATOR_CONTROL}},
+    {CSR_REVELATOR_MM_ID, {"revelator_mm_id", MISCREG_REVELATOR_MM_ID}},
+    {CSR_REVELATOR_SECRET, {"revelator_secret", MISCREG_REVELATOR_SECRET}},
+    {CSR_REVELATOR_SATP, {"revelator_satp", MISCREG_REVELATOR_SATP}},
+    {CSR_REVELATOR_TIER1, {"revelator_tier1", MISCREG_REVELATOR_TIER1}},
+    {CSR_REVELATOR_TIER2, {"revelator_tier2", MISCREG_REVELATOR_TIER2}},
+    {CSR_REVELATOR_TIER3, {"revelator_tier3", MISCREG_REVELATOR_TIER3}},
+    {CSR_REVELATOR_FALLBACK, {"revelator_fallback", MISCREG_REVELATOR_FALLBACK}},
 
     {CSR_MVENDORID, {"mvendorid", MISCREG_VENDORID}},
     {CSR_MARCHID, {"marchid", MISCREG_ARCHID}},

@@ -182,11 +182,14 @@ class SnoopFilter : public SimObject
      * filter and let them update the snoop filter state.  No
      * additional routing happens.
      *
-     * @param cpkt     Pointer to const Packet holding the snoop response.
+     * @param addr The snoop response address.
+     * @param secure Whether the response belongs to the secure address space.
+     * @param has_sharers Whether any snooped cache still has a copy.
      * @param rsp_port ResponsePort that sends the response.
      * @param req_port RequestPort through which the response is forwarded.
      */
-    void updateSnoopForward(const Packet *cpkt, const ResponsePort& rsp_port,
+    void updateSnoopForward(Addr addr, bool secure, bool has_sharers,
+                            const ResponsePort& rsp_port,
                             const RequestPort& req_port);
 
     /**

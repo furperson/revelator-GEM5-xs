@@ -50,6 +50,7 @@
 
 #include "arch/riscv/pagetable_walker.hh"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -70,13 +71,72 @@
 #include "debug/PageTableWalker2.hh"
 #include "debug/PageTableWalker3.hh"
 #include "debug/PageTableWalkerTwoStage.hh"
+#include "debug/RevelatorTiming.hh"
 #include "mem/packet_access.hh"
 #include "mem/request.hh"
+#include "mem/revelator_bandwidth.hh"
+#include "mem/revelator_speculation.hh"
 
 namespace gem5
 {
 
 namespace RiscvISA {
+
+namespace
+{
+enum LatencyOutcome { Ok, Failed, Squashed, Stale };
+enum CandidateSkip { InvalidCandidate, Policy, UnsafeLine, PortRejected };
+
+void
+kindCount(statistics::Vector &stat, unsigned kind)
+{
+    ++stat[0];
+    ++stat[kind];
+}
+
+unsigned accessClass(BaseMMU::Mode mode) { return mode == BaseMMU::Write; }
+}
+
+Walker::LatencyStats::LatencyStats(
+    statistics::Group *parent, const char *name,
+    std::initializer_list<const char *> classes)
+    : statistics::Group(parent, name),
+      ADD_STAT(count, statistics::units::Count::get(), "Completed samples"),
+      ADD_STAT(sum, statistics::units::Tick::get(), "Sum of sample latency")
+{
+    count.init(classes.size());
+    sum.init(classes.size());
+    histogram.reserve(classes.size());
+    unsigned index = 0;
+    for (const char *label : classes) {
+        count.subname(index, label);
+        sum.subname(index++, label);
+        auto hist = std::make_unique<statistics::Histogram>(
+            this, label, statistics::units::Tick::get(), "Latency histogram");
+        hist->init(32).flags(statistics::nozero);
+        histogram.push_back(std::move(hist));
+    }
+}
+
+void
+Walker::LatencyStats::sample(unsigned index, Tick ticks)
+{
+    ++count[index];
+    sum[index] += ticks;
+    histogram[index]->sample(ticks);
+}
+
+// Keep the outcome ordering identical across all latency components.
+#define MEMORY_LATENCY_CLASSES \
+    {"read_ok", "read_fault", "read_squash", "read_stale", \
+     "write_ok", "write_fault", "write_squash", "write_stale"}
+#define MISS_LATENCY_CLASSES \
+    {"root_read_ok", "root_read_fault", "root_read_squash", "root_read_stale", \
+     "root_write_ok", "root_write_fault", "root_write_squash", \
+     "root_write_stale", \
+     "nonleaf_read_ok", "nonleaf_read_fault", "nonleaf_read_squash", \
+     "nonleaf_read_stale", "nonleaf_write_ok", "nonleaf_write_fault", \
+     "nonleaf_write_squash", "nonleaf_write_stale"}
 
 Walker::WalkerStats::WalkerStats(statistics::Group *parent)
     : statistics::Group(parent),
@@ -89,8 +149,1183 @@ Walker::WalkerStats::WalkerStats(statistics::Group *parent)
                    statistics::units::Cycle,
                    statistics::units::Count>::get(),
                "Average PTW memory latency",
-               ptwMemCycle / ptwMemCount)
+               ptwMemCycle / ptwMemCount),
+      ADD_STAT(revelatorEligibleMisses, statistics::units::Count::get(),
+               "Eligible direct one-stage misses"),
+      ADD_STAT(revelatorIssuedData, statistics::units::Count::get(),
+               "Issued Revelator data-line reads"),
+      ADD_STAT(revelatorIssuedPt, statistics::units::Count::get(),
+               "Issued Revelator final-PTE reads"),
+      ADD_STAT(revelatorSkips, statistics::units::Count::get(),
+               "Skipped Revelator candidates"),
+      ADD_STAT(revelatorFullMatches, statistics::units::Count::get(),
+               "Exact Revelator physical matches"),
+      ADD_STAT(revelatorLineMatches, statistics::units::Count::get(),
+               "Revelator cache-line matches"),
+      ADD_STAT(revelatorCancellations, statistics::units::Count::get(),
+               "Wrong outstanding reads whose private fill was suppressed"),
+      ADD_STAT(revelatorInvalidations, statistics::units::Count::get(),
+               "Wrong predictions marked for private L2 line removal"),
+      ADD_STAT(revelatorJournalOverflow, statistics::units::Count::get(),
+               "Revelator journal overflows"),
+      ADD_STAT(revelatorFaults, statistics::units::Count::get(),
+               "Faulted Revelator walks"),
+      ADD_STAT(revelatorNoContext, statistics::units::Count::get(),
+               "Eligible misses without active context"),
+      ADD_STAT(revelatorDuplicateCandidates, statistics::units::Count::get(),
+               "Duplicate Revelator candidate lines"),
+      ADD_STAT(revelatorResponseErrors, statistics::units::Count::get(),
+               "Errors returned by speculative requests"),
+      ADD_STAT(revelatorPeerSupplied, statistics::units::Count::get(),
+               "Candidate reads answered authoritatively by a peer cache"),
+      ADD_STAT(revelatorEarlyMatches, statistics::units::Count::get(),
+               "Matching candidate responses before demand resolution"),
+      ADD_STAT(revelatorLateMatches, statistics::units::Count::get(),
+               "Matching candidate responses after demand resolution"),
+      ADD_STAT(revelatorBeforePtw, statistics::units::Count::get(),
+               "Speculative reads sent before first authoritative PTW read"),
+      ADD_STAT(revelatorMissToPtwCycles, statistics::units::Cycle::get(),
+               "Sum of miss-to-first-authoritative-read cycles"),
+      ADD_STAT(revelatorMissToIssueCycles, statistics::units::Cycle::get(),
+               "Sum of miss-to-speculative-issue cycles"),
+      ADD_STAT(revelatorAbortedBeforeIssue, statistics::units::Count::get(),
+               "Reserved candidates discarded before walker port issue"),
+      ADD_STAT(revelatorLeafAlreadyRequested, statistics::units::Count::get(),
+               "Final PTE candidates skipped after the authoritative read"),
+      ADD_STAT(revelatorPlacementWindows, statistics::units::Count::get(),
+               "Closed placement windows of successful data allocations"),
+      ADD_STAT(revelatorPlacementEmpty, statistics::units::Count::get(),
+               "Observations with no new successful data allocations"),
+      ADD_STAT(revelatorPlacementPartial, statistics::units::Count::get(),
+               "Observations below the configured placement window"),
+      ADD_STAT(revelatorPlacementSamples, statistics::units::Count::get(),
+               "Successful data allocations in closed placement windows"),
+      ADD_STAT(revelatorPlacementTier1, statistics::units::Count::get(),
+               "Tier 1 allocations in closed placement windows"),
+      ADD_STAT(revelatorPlacementTier2, statistics::units::Count::get(),
+               "Tier 2 allocations in closed placement windows"),
+      ADD_STAT(revelatorPlacementTier3, statistics::units::Count::get(),
+               "Tier 3 allocations in closed placement windows"),
+      ADD_STAT(revelatorPlacementRegressions, statistics::units::Count::get(),
+               "Placement counter regressions or rebinds"),
+      ADD_STAT(revelatorDecisions, statistics::units::Count::get(),
+               "Revelator data-filter decisions at eligible misses"),
+      ADD_STAT(revelatorDecisionMaskedTiers, statistics::units::Count::get(),
+               "Tiers selected by the placement/accuracy mask"),
+      ADD_STAT(revelatorDecisionBudget, statistics::units::Count::get(),
+               "Bandwidth budget observed at Revelator decisions"),
+      ADD_STAT(revelatorDecisionPlannedData, statistics::units::Count::get(),
+               "Data candidates planned before journal and safety limits"),
+      ADD_STAT(revelatorDataSuppressedByPlacement,
+               statistics::units::Count::get(),
+               "Configured data tiers rejected by the placement mask"),
+      ADD_STAT(revelatorDataSuppressedByBandwidth,
+               statistics::units::Count::get(),
+               "Masked data tiers beyond the bandwidth budget"),
+      ADD_STAT(revelatorAccuracyCompletions, statistics::units::Count::get(),
+               "Authoritative data walks sampled by accuracy-only"),
+      ADD_STAT(revelatorAccuracyEpochs, statistics::units::Count::get(),
+               "Completed 256-walk accuracy epochs"),
+      ADD_STAT(revelatorAccuracyTested1, statistics::units::Count::get(),
+               "Tier 1 candidates tested by accuracy-only"),
+      ADD_STAT(revelatorAccuracyTested2, statistics::units::Count::get(),
+               "Tier 2 candidates tested by accuracy-only"),
+      ADD_STAT(revelatorAccuracyTested3, statistics::units::Count::get(),
+               "Tier 3 candidates tested by accuracy-only"),
+      ADD_STAT(revelatorAccuracyTier1, statistics::units::Count::get(),
+               "Tier 1 line matches in closed accuracy epochs"),
+      ADD_STAT(revelatorAccuracyTier2, statistics::units::Count::get(),
+               "Tier 2 line matches in closed accuracy epochs"),
+      ADD_STAT(revelatorAccuracyTier3, statistics::units::Count::get(),
+               "Tier 3 line matches in closed accuracy epochs"),
+      ADD_STAT(revelatorAccuracyMaskedTiers, statistics::units::Count::get(),
+               "Tiers published by closed accuracy epochs"),
+      ADD_STAT(revelatorEligibleGroups, statistics::units::Count::get(),
+               "Eligible distinct native translation miss groups"),
+      ADD_STAT(revelatorEligibleBoundGroups, statistics::units::Count::get(),
+               "Eligible groups with an active matching BIND"),
+      ADD_STAT(revelatorEligibleReadGroups, statistics::units::Count::get(),
+               "Eligible distinct read miss groups"),
+      ADD_STAT(revelatorEligibleBoundReadGroups, statistics::units::Count::get(),
+               "Eligible distinct bound read miss groups"),
+      ADD_STAT(revelatorJoinedWalk, statistics::units::Count::get(),
+               "Eligible requestors joining a live walk"),
+      ADD_STAT(revelatorMissWithoutWalk, statistics::units::Count::get(),
+               "Eligible requestors finished without starting or joining PTW"),
+      ADD_STAT(revelatorMissRelookupHit, statistics::units::Count::get(),
+               "Eligible requestors resolved by relookup instead of PTW"),
+      ADD_STAT(revelatorStaleWalks, statistics::units::Count::get(),
+               "Shared walks retried after a stale result"),
+      ADD_STAT(revelatorDecisionsWithIssue, statistics::units::Count::get(),
+               "Groups with at least one candidate accepted at walker port"),
+      ADD_STAT(revelatorGroupsExactMatch, statistics::units::Count::get(),
+               "Groups with an issued candidate matching the exact address"),
+      ADD_STAT(revelatorGroupsLineMatch, statistics::units::Count::get(),
+               "Groups with an issued candidate matching the cache line"),
+      ADD_STAT(revelatorGroupsReused, statistics::units::Count::get(),
+               "Groups whose candidate actually supplied isolated bytes"),
+      ADD_STAT(revelatorIssuedGroupsNoPtw, statistics::units::Count::get(),
+               "Groups that issued without sending an authoritative PTW read"),
+      ADD_STAT(revelatorCandidatesEvaluable, statistics::units::Count::get(),
+               "Issued candidates with an authoritative comparison address"),
+      ADD_STAT(revelatorCandidatesExactMatch, statistics::units::Count::get(),
+               "Issued candidates matching the exact authoritative address"),
+      ADD_STAT(revelatorCandidatesLineMatch, statistics::units::Count::get(),
+               "Issued candidates matching the authoritative cache line"),
+      ADD_STAT(revelatorAuthorized, statistics::units::Count::get(),
+               "Candidates attached to an authoritative request"),
+      ADD_STAT(revelatorAckFilled, statistics::units::Count::get(),
+               "Terminal successful isolated-fill acknowledgements"),
+      ADD_STAT(revelatorAckError, statistics::units::Count::get(),
+               "Terminal speculative error acknowledgements by candidate kind"),
+      ADD_STAT(revelatorAckPeer, statistics::units::Count::get(),
+               "Terminal peer-served acknowledgements by candidate kind"),
+      ADD_STAT(revelatorCandidateSkips, statistics::units::Count::get(),
+               "Other candidate skips by cause"),
+      ADD_STAT(revelatorJournalAdmissionAttempts, statistics::units::Count::get(),
+               "Decisions that requested a journal slot"),
+      ADD_STAT(revelatorJournalAdmitted, statistics::units::Count::get(),
+               "Journal slots reserved"),
+      ADD_STAT(revelatorJournalReleased, statistics::units::Count::get(),
+               "Journal slots released"),
+      ADD_STAT(revelatorJournalOpenStart, statistics::units::Count::get(),
+               "Live journal slots at stats reset"),
+      ADD_STAT(revelatorJournalOpenEnd, statistics::units::Count::get(),
+               "Live journal slots at stats dump"),
+      ADD_STAT(revelatorJournalPeak, statistics::units::Count::get(),
+               "Peak live journal slots since reset"),
+      ADD_STAT(revelatorJournalOccupancyTicks, statistics::units::Tick::get(),
+               "Integral of journal occupancy (slot-ticks)"),
+      ADD_STAT(revelatorJournalLifetimeTicks, statistics::units::Tick::get(),
+               "Sum of released slots' reservation-to-release ticks"),
+      ADD_STAT(revelatorPendingStart, statistics::units::Count::get(),
+               "Walker-issued candidates awaiting ACK at reset"),
+      ADD_STAT(revelatorPendingEnd, statistics::units::Count::get(),
+               "Walker-issued candidates awaiting ACK at dump"),
+      ADD_STAT(revelatorReadDecisions, statistics::units::Count::get(),
+               "Revelator decisions on read misses"),
+      ADD_STAT(revelatorReadBudget, statistics::units::Count::get(),
+               "Read decision counts by data budget"),
+      ADD_STAT(revelatorReadMaskedTiers, statistics::units::Count::get(),
+               "Read decision counts by masked tier count"),
+      ADD_STAT(revelatorReadPlannedDegree, statistics::units::Count::get(),
+               "Read decision counts by planned data degree"),
+      ADD_STAT(revelatorReadIssuedDegree, statistics::units::Count::get(),
+               "Read decision resolutions by issued data degree"),
+      ADD_STAT(revelatorPtwStartedGroups, statistics::units::Count::get(),
+               "Journal groups that sent their first authoritative PTW read"),
+      ADD_STAT(demandTranslationStarts, statistics::units::Count::get(),
+               "Started timing data translation fragments"),
+      ADD_STAT(demandL2MissStarts, statistics::units::Count::get(),
+               "Timing data fragments observing their first final TLB miss"),
+      ADD_STAT(ptwWalkStarts, statistics::units::Count::get(),
+               "Shared timing demand walks started, including retried attempts"),
+      ADD_STAT(ptwPacketServiceStarts, statistics::units::Count::get(),
+               "Accepted ordinary PTW packets (reads, prefetches and writes)"),
+      ADD_STAT(latencyCohortStartTick, statistics::units::Tick::get(),
+               "Stats-reset tick opening admissions to the latency cohort"),
+      ADD_STAT(latencyCohortEndTick, statistics::units::Tick::get(),
+               "First stats-dump tick closing admissions to the latency cohort"),
+      ADD_STAT(revelatorProvisionalMisses, statistics::units::Count::get(),
+               "Individually eligible first misses before native grouping"),
+      ADD_STAT(demandTranslationPreEpochCompletions,
+               statistics::units::Count::get(),
+               "Completed demand translations started before reset"),
+      ADD_STAT(ptwWalkPreEpochCompletions, statistics::units::Count::get(),
+               "Completed shared walks started before reset"),
+      ADD_STAT(ptwReadPreEpochCompletions, statistics::units::Count::get(),
+               "PTW packet replies to sends before reset"),
+      // WalkerStats is merged into the Walker. Named subgroups must be
+      // attached there directly so the stats output traversal can see them.
+      demandTranslationLatencyTicks(
+          parent, "demandTranslationLatencyTicks", MEMORY_LATENCY_CLASSES),
+      demandL2MissToFinishTicks(
+          parent, "demandL2MissToFinishTicks", MISS_LATENCY_CLASSES),
+      ptwWalkLatencyTicks(parent, "ptwWalkLatencyTicks", MISS_LATENCY_CLASSES),
+      ptwMissToAdmissionTicks(
+          parent, "ptwMissToAdmissionTicks", MISS_LATENCY_CLASSES),
+      ptwAdmissionToFirstReadTicks(
+          parent, "ptwAdmissionToFirstReadTicks", MISS_LATENCY_CLASSES),
+      ptwFirstReadToFinishTicks(
+          parent, "ptwFirstReadToFinishTicks", MISS_LATENCY_CLASSES),
+      ptwReadLatencyTicks(parent, "ptwReadLatencyTicks",
+          {"demand_ok", "demand_fault", "demand_squash", "demand_stale",
+           "pte_reuse_ok", "pte_reuse_fault", "pte_reuse_squash",
+           "pte_reuse_stale",
+           "prefetch_ok", "prefetch_fault", "prefetch_squash", "prefetch_stale",
+           "ad_write_ok", "ad_write_fault", "ad_write_squash", "ad_write_stale"})
 {
+    for (auto *stat : {&revelatorDecisionsWithIssue, &revelatorGroupsExactMatch,
+            &revelatorGroupsLineMatch, &revelatorGroupsReused,
+            &revelatorIssuedGroupsNoPtw, &revelatorCandidatesEvaluable,
+            &revelatorCandidatesExactMatch, &revelatorCandidatesLineMatch,
+            &revelatorAuthorized, &revelatorAckFilled, &revelatorAckError,
+            &revelatorAckPeer, &revelatorPendingStart, &revelatorPendingEnd}) {
+        stat->init(3).subname(0, "any").subname(1, "data").subname(2, "pte");
+    }
+    revelatorCandidateSkips.init(4)
+        .subname(InvalidCandidate, "invalid")
+        .subname(Policy, "policy")
+        .subname(UnsafeLine, "ram_pma_pmp")
+        .subname(PortRejected, "port");
+    for (auto *stat : {&revelatorReadBudget, &revelatorReadMaskedTiers,
+            &revelatorReadPlannedDegree, &revelatorReadIssuedDegree}) {
+        stat->init(4).subname(0, "0").subname(1, "1")
+            .subname(2, "2").subname(3, "3");
+    }
+}
+
+#undef MEMORY_LATENCY_CLASSES
+#undef MISS_LATENCY_CLASSES
+
+void
+Walker::beginTimingTranslation(const RequestPtr &req)
+{
+    req->translationLatencyEpoch = activeLatencyEpoch();
+    if (req->translationLatencyEpoch)
+        ++stats.demandTranslationStarts;
+    req->translationStartedAt = curTick();
+    req->translationLeafMissAt = MaxTick;
+    req->translationMissLatencyEpoch = 0;
+    req->translationMissNonleaf = req->revelatorEligible =
+        req->revelatorBoundMiss = req->revelatorGroupAssigned =
+        req->translationWalkAttached = false;
+}
+
+void
+Walker::markTranslationLeafMiss(const RequestPtr &req, bool nonleaf)
+{
+    if (req->translationStartedAt != MaxTick &&
+        req->translationLeafMissAt == MaxTick) {
+        req->translationLeafMissAt = curTick();
+        req->translationMissNonleaf = nonleaf;
+        req->translationMissLatencyEpoch = activeLatencyEpoch();
+        if (req->translationMissLatencyEpoch)
+            ++stats.demandL2MissStarts;
+    }
+}
+
+void
+Walker::countEligibleGroup(const RequestPtr &req, BaseMMU::Mode mode)
+{
+    ++stats.revelatorEligibleGroups;
+    if (req->revelatorBoundMiss)
+        ++stats.revelatorEligibleBoundGroups;
+    if (mode == BaseMMU::Read) {
+        ++stats.revelatorEligibleReadGroups;
+        if (req->revelatorBoundMiss)
+            ++stats.revelatorEligibleBoundReadGroups;
+    }
+}
+
+void
+Walker::finishTimingTranslation(Fault fault, const RequestPtr &req,
+                                ThreadContext *tc, BaseMMU::Mode mode,
+                                BaseMMU::Translation *translation)
+{
+    if (req->translationStartedAt != MaxTick) {
+        const bool squashed = translation->squashed();
+        const unsigned outcome = squashed ? Squashed :
+            fault != NoFault ? Failed : Ok;
+        const unsigned index = accessClass(mode) * 4 + outcome;
+        if (req->translationLatencyEpoch == latencyEpoch) {
+            stats.demandTranslationLatencyTicks.sample(
+                index, curTick() - req->translationStartedAt);
+        } else if (req->translationStartedAt < statsEpochStart) {
+            ++stats.demandTranslationPreEpochCompletions;
+        }
+        if (req->translationMissLatencyEpoch == latencyEpoch) {
+            stats.demandL2MissToFinishTicks.sample(
+                index + 8 * req->translationMissNonleaf,
+                curTick() - req->translationLeafMissAt);
+        }
+        if (req->revelatorEligible && !req->translationWalkAttached) {
+            countEligibleGroup(req, mode);
+            req->revelatorGroupAssigned = true;
+            ++stats.revelatorMissWithoutWalk;
+            if (outcome == Ok)
+                ++stats.revelatorMissRelookupHit;
+        }
+        req->translationStartedAt = MaxTick;
+    }
+    translation->finish(fault, req, tc, mode);
+}
+
+void
+Walker::observeRevelatorMiss(ThreadContext *tc,
+                            BaseMMU::Translation *translation,
+                            const RequestPtr &req, BaseMMU::Mode mode)
+{
+    if (!enableRevelator || !revelatorPort.isConnected() ||
+        drainState() != DrainState::Running || !sys->isTimingMode() ||
+        !translation || translation->squashed() || req->isPrefetch() ||
+        mode == BaseMMU::Execute || req->get_two_stage_state() ||
+        tc->readMiscRegNoEffect(MISCREG_PRV) != PrivilegeMode::PRV_U ||
+        (tc->readMiscRegNoEffect(MISCREG_MENVCFG) & (1ULL << 62)) ||
+        revelatorPageShift != RevelatorPageShift ||
+        revelatorLineSize != RevelatorLineSize)
+        return;
+
+    auto ctx = tlb->captureTranslationContext(tc, req, mode);
+    if (ctx.twoStage || ctx.virt || ctx.pmode != PrivilegeMode::PRV_U ||
+        ctx.satp.mode != AddrXlateMode::SV48)
+        return;
+
+    const Addr vpn = req->getVaddr() >> RevelatorPageShift;
+    const bool active = revelatorActiveWalk(tc, req, mode, ctx);
+    RevelatorContext bound;
+    const bool hasBound = revelatorGetContext(tc, bound) &&
+        bound.satp == static_cast<RegVal>(ctx.satp);
+    if (!req->revelatorEligible) {
+        req->revelatorEligible = true;
+        // Until native attachment or a no-walk completion, a queue entry
+        // owns no group: even two same-page entries can start distinct walks.
+        req->revelatorBoundMiss = hasBound;
+        ++stats.revelatorProvisionalMisses;
+    }
+    if (active)
+        return;
+    for (const auto &walk : revelatorJournal) {
+        if (walk.id && !walk.resolved && walk.tc == tc && walk.mode == mode &&
+            walk.context == ctx && walk.context.status == ctx.status &&
+            (!walk.owner || (!walk.owner->finishing &&
+                             !walk.owner->resultStale)) &&
+            walk.req->get_virt() == req->get_virt() &&
+            walk.req->get_twoStageTranslateMode() ==
+                req->get_twoStageTranslateMode() &&
+            walk.req->get_vsatp_0_mode() == req->get_vsatp_0_mode() &&
+            walk.req->getVaddr() >> RevelatorPageShift == vpn) {
+            return; // The live walk, not a global VPN filter, owns issuance.
+        }
+    }
+
+    ++stats.revelatorEligibleMisses;
+    if (!hasBound) {
+        ++stats.revelatorNoContext;
+        return;
+    }
+    const uint64_t decisionId = ++nextRevelatorDecisionId;
+    const Addr va = req->getVaddr();
+    const unsigned tiers = (mode == BaseMMU::Read && revelatorPredictData) ?
+        std::min(revelatorDataTiers, 3U) : 0;
+    std::array<bool, 3> mask{};
+    std::array<bool, 3> issueMask{};
+    unsigned budget = 0;
+    unsigned maskedTiers = 0;
+    unsigned planned = 0;
+    bool estimateValid = true;
+    const char *modeName = "fixed-budget";
+
+    // The filter decision is made before journal admission: a full journal
+    // suppresses issuance but must not hide the observed placement/bandwidth
+    // decision or disturb the authoritative walk.
+    if (revelatorFilterMode == RevelatorFilterMode::FixedBudget) {
+        const double total = revelatorPlacementThreshold == 0 ? 0.0 :
+            std::accumulate(bound.dataCounters.begin(),
+                            bound.dataCounters.end(), 0.0);
+        budget = std::min(revelatorDataBudget, 3U);
+        for (unsigned seed = 1; seed <= tiers; ++seed) {
+            if (planned >= budget ||
+                (total > 0.0 && total >= revelatorWindowSize &&
+                 100.0 * bound.dataCounters[seed] <
+                    total * revelatorPlacementThreshold)) {
+                ++stats.revelatorSkips;
+                ++stats.revelatorCandidateSkips[Policy];
+                continue;
+            }
+            mask[seed - 1] = true;
+            issueMask[seed - 1] = true;
+            ++maskedTiers;
+            ++planned;
+        }
+    } else {
+        if (revelatorFilterMode == RevelatorFilterMode::Dynamic) {
+            modeName = "dynamic";
+            const auto placement = revelatorPlacement.observe(
+                bound, revelatorWindowSize, revelatorPlacementThreshold);
+            if (placement.windowClosed) {
+                ++stats.revelatorPlacementWindows;
+                stats.revelatorPlacementSamples += placement.samples;
+                stats.revelatorPlacementTier1 += placement.delta[1];
+                stats.revelatorPlacementTier2 += placement.delta[2];
+                stats.revelatorPlacementTier3 += placement.delta[3];
+            } else if (placement.empty) {
+                ++stats.revelatorPlacementEmpty;
+            } else if (placement.regressed) {
+                ++stats.revelatorPlacementRegressions;
+            } else if (!placement.estimateValid) {
+                ++stats.revelatorPlacementPartial;
+            }
+            estimateValid = placement.estimateValid;
+            if (estimateValid)
+                mask = placement.mask;
+            else
+                mask[0] = true; // conservative start: tier 1 only
+            budget = revelatorBandwidth ? revelatorBandwidth->budget() : 0;
+        } else {
+            modeName = "accuracy-only";
+            mask = revelatorAccuracy.currentMask();
+            budget = tiers; // no bandwidth adaptation in this control
+        }
+        for (unsigned i = tiers; i < mask.size(); ++i)
+            mask[i] = false;
+
+        const auto selection = revelatorSelectData(mask, tiers, budget);
+        issueMask = selection.issue;
+        maskedTiers = selection.maskedTiers;
+        planned = selection.planned;
+        stats.revelatorDataSuppressedByPlacement +=
+            selection.suppressedByPlacement;
+        stats.revelatorDataSuppressedByBandwidth +=
+            selection.suppressedByBandwidth;
+    }
+
+    ++stats.revelatorDecisions;
+    stats.revelatorDecisionMaskedTiers += maskedTiers;
+    stats.revelatorDecisionBudget += budget;
+    stats.revelatorDecisionPlannedData += planned;
+    if (mode == BaseMMU::Read) {
+        ++stats.revelatorReadDecisions;
+        ++stats.revelatorReadBudget[std::min(budget, 3U)];
+        ++stats.revelatorReadMaskedTiers[maskedTiers];
+        ++stats.revelatorReadPlannedDegree[planned];
+    }
+
+    if (planned == 0 && !revelatorPredictPt) {
+        if (mode == BaseMMU::Read)
+            ++stats.revelatorReadIssuedDegree[0];
+        DPRINTF(RevelatorTiming,
+                "decision decision=%llu id=0 mode=%s b=%u mask=%u%u%u "
+                "D=0 estimate=%u pte=0 empty=1\n", decisionId, modeName,
+                budget, mask[0], mask[1], mask[2], estimateValid);
+        return;
+    }
+
+    ++stats.revelatorJournalAdmissionAttempts;
+    const auto slot = std::find_if(revelatorJournal.begin(),
+        revelatorJournal.end(),
+        [](const RevelatorWalk &entry) { return entry.id == 0; });
+    if (slot == revelatorJournal.end()) {
+        ++stats.revelatorJournalOverflow;
+        if (mode == BaseMMU::Read)
+            ++stats.revelatorReadIssuedDegree[0];
+        DPRINTF(RevelatorTiming,
+                "decision decision=%llu id=0 mode=%s b=%u mask=%u%u%u "
+                "D=%u estimate=%u pte=%u overflow=1\n", decisionId, modeName,
+                budget, mask[0], mask[1], mask[2], planned, estimateValid,
+                revelatorPredictPt ? 1 : 0);
+        return;
+    }
+
+    slot->id = ++nextRevelatorWalkId;
+    updateRevelatorJournalStats();
+    ++stats.revelatorJournalAdmitted;
+    ++revelatorActiveWalks;
+    if (revelatorActiveWalks > stats.revelatorJournalPeak.value())
+        stats.revelatorJournalPeak = revelatorActiveWalks;
+    slot->decisionId = decisionId;
+    slot->generation = bound.generation;
+    slot->tc = tc;
+    slot->req = req;
+    slot->mode = mode;
+    slot->context = ctx;
+    slot->translation = translation;
+    slot->missedAt = curTick();
+    if (revelatorMissTime)
+        slot->hashReady = clockEdge(revelatorHashLatency);
+    DPRINTF(RevelatorTiming, "miss id=%llu decision=%llu va=%#lx\n",
+            slot->id, decisionId, req->getVaddr());
+    const auto add = [&](const RevelatorCandidate &candidate) {
+        if (!candidate.valid) {
+            ++stats.revelatorSkips;
+            ++stats.revelatorCandidateSkips[InvalidCandidate];
+            return;
+        }
+        slot->records[slot->count++].candidate = candidate;
+    };
+
+    // Reserve the independent final-PTE request before spending the data
+    // budget; priority among data requests remains in tier order.
+    if (revelatorPredictPt) {
+        add(bound.candidate(va, true, 1, revelatorRamBase,
+                            revelatorRamEnd, RevelatorLineSize));
+    }
+    for (unsigned seed = 1; seed <= tiers; ++seed) {
+        if (issueMask[seed - 1])
+            add(bound.candidate(va, false, seed, revelatorRamBase,
+                                revelatorRamEnd, RevelatorLineSize));
+    }
+
+    DPRINTF(RevelatorTiming,
+            "decision decision=%llu id=%llu mode=%s b=%u mask=%u%u%u "
+            "D=%u estimate=%u pte=%u\n", decisionId, slot->id, modeName,
+            budget, mask[0], mask[1], mask[2], planned, estimateValid,
+            revelatorPredictPt ? 1 : 0);
+    wakeRevelator(clockEdge(Cycles(1)));
+}
+
+bool
+Walker::revelatorActiveWalk(ThreadContext *tc, const RequestPtr &req,
+                            BaseMMU::Mode mode,
+                            const TLB::TranslationContext &context) const
+{
+    for (const auto *state : currStates) {
+        if (!state || !state->timing || state->mode != mode ||
+            state->functional)
+            continue;
+        if (!(state->walkContext == context) ||
+            state->walkContext.status != context.status)
+            continue;
+        for (const auto &requestor : state->requestors) {
+            if (requestor.fromForwardPreReq || requestor.fromBackPreReq ||
+                requestor.tc != tc || !requestor.req)
+                continue;
+            if (requestor.req->get_virt() != req->get_virt() ||
+                requestor.req->get_twoStageTranslateMode() !=
+                    req->get_twoStageTranslateMode() ||
+                requestor.req->get_vsatp_0_mode() !=
+                    req->get_vsatp_0_mode() ||
+                requestor.req->getVaddr() >> RevelatorPageShift !=
+                    req->getVaddr() >> RevelatorPageShift)
+                continue;
+            return true;
+        }
+    }
+    return false;
+}
+
+Walker::RevelatorWalk *
+Walker::findRevelator(const RequestPtr &req)
+{
+    if (!revelatorActiveWalks)
+        return nullptr;
+    for (auto &walk : revelatorJournal) {
+        if (walk.id && !walk.resolved && walk.req == req)
+            return &walk;
+    }
+    return nullptr;
+}
+
+void
+Walker::abandonRevelatorMiss(const RequestPtr &req)
+{
+    if (auto *walk = findRevelator(req); walk && !walk->owner)
+        resolveRevelator(*walk, "no_walk", false);
+}
+
+void
+Walker::invalidateRevelator()
+{
+    if (!enableRevelator)
+        return;
+    for (auto &walk : revelatorJournal) {
+        if (walk.id && !walk.resolved)
+            resolveRevelator(walk, "context", false);
+    }
+    revelatorPlacement.reset();
+    revelatorAccuracy.reset();
+    revelatorEpoch->advance();
+}
+
+void
+Walker::revelatorPublish(const RevelatorContext &context, bool bind)
+{
+    if (!enableRevelator)
+        return;
+    if (bind) {
+        revelatorPlacement.reset();
+        revelatorAccuracy.reset();
+    }
+    // REFRESH moves only the latest endpoint.  The placement window handles
+    // duplicate, partial, empty, and regressing snapshots itself.
+    auto decision = revelatorPlacement.observe(
+        context, revelatorWindowSize, revelatorPlacementThreshold);
+    if (decision.windowClosed) {
+        ++stats.revelatorPlacementWindows;
+        stats.revelatorPlacementSamples += decision.samples;
+        stats.revelatorPlacementTier1 += decision.delta[1];
+        stats.revelatorPlacementTier2 += decision.delta[2];
+        stats.revelatorPlacementTier3 += decision.delta[3];
+    } else if (decision.empty) {
+        ++stats.revelatorPlacementEmpty;
+    } else if (decision.regressed) {
+        ++stats.revelatorPlacementRegressions;
+    } else if (!decision.estimateValid) {
+        ++stats.revelatorPlacementPartial;
+    }
+}
+
+void
+Walker::startRevelatorPtw(WalkerState &state)
+{
+    auto *walk = state.revelator;
+    if (!walk || walk->ptwStarted)
+        return;
+    walk->ptwStarted = true;
+    walk->firstPtwReadAt = curTick();
+    for (const auto &record : walk->records) {
+        if (record.token)
+            record.token->firstPtwReadAt = curTick();
+    }
+    stats.revelatorMissToPtwCycles += ticksToCycles(curTick() - walk->missedAt);
+    ++stats.revelatorPtwStartedGroups;
+    DPRINTF(RevelatorTiming, "ptw_start id=%llu level=%d\n",
+            walk->id, state.level);
+    if (!revelatorMissTime) {
+        walk->hashReady = clockEdge(revelatorHashLatency);
+        wakeRevelator(walk->hashReady);
+    }
+}
+
+void
+Walker::wakeRevelator(Tick when)
+{
+    if (!revelatorIssueEvent.scheduled())
+        schedule(revelatorIssueEvent, when);
+    else if (when < revelatorIssueEvent.when())
+        reschedule(revelatorIssueEvent, when);
+}
+
+void
+Walker::serviceRevelator()
+{
+    bool live = false;
+    for (auto &walk : revelatorJournal) {
+        if (!walk.id || walk.resolved)
+            continue;
+        if (walk.translation->squashed())
+            resolveRevelator(walk, "squash", false);
+        else if (!revelatorContextValid(walk))
+            resolveRevelator(walk, "context", false);
+        else
+            live = true;
+    }
+    if (!live)
+        return;
+
+    unsigned budget = revelatorIssueWidth;
+    for (size_t idle = 0; idle < revelatorJournal.size() && budget &&
+         !revelatorPortBlocked;) {
+        auto &walk = revelatorJournal[revelatorIssueCursor];
+        if (++revelatorIssueCursor == revelatorJournal.size())
+            revelatorIssueCursor = 0;
+        if (!walk.id || walk.resolved || walk.hashReady > curTick() ||
+            walk.nextCandidate == walk.count) {
+            ++idle;
+            continue;
+        }
+        idle = 0;
+        issueRevelator(walk, walk.nextCandidate++);
+        --budget;
+    }
+    // Also observe squashes of queued entries and of live walks without
+    // remaining candidates; no callback from the ISA-independent ROB needed.
+    wakeRevelator(clockEdge(Cycles(1)));
+}
+
+bool
+Walker::safeRevelatorLine(Addr line, PrivilegeMode mode) const
+{
+    if (line > MaxAddr - RevelatorLineSize)
+        return false;
+    const Addr end = line + RevelatorLineSize;
+    return std::any_of(revelatorRamRanges.begin(), revelatorRamRanges.end(),
+        [&](const AddrRange &ram) {
+            return !ram.interleaved() && line >= ram.start() && end <= ram.end();
+        }) &&
+        std::none_of(revelatorRomRanges.begin(), revelatorRomRanges.end(),
+        [&](const AddrRange &rom) {
+            return line < rom.end() && rom.start() < end;
+        }) &&
+        pma->allowRevelatorRead(line, RevelatorLineSize) &&
+        pmp->allowRevelatorRead(line, RevelatorLineSize, mode);
+}
+
+void
+Walker::issueRevelator(RevelatorWalk &walk, unsigned index)
+{
+    auto &record = walk.records[index];
+    const bool table = record.candidate.table;
+    const Addr line = record.candidate.lineAddress;
+    if (table && walk.leafRequested) {
+        ++stats.revelatorLeafAlreadyRequested;
+        return;
+    }
+    if (!safeRevelatorLine(line, table ? PrivilegeMode::PRV_S :
+                                       PrivilegeMode::PRV_U)) {
+        ++stats.revelatorSkips;
+        ++stats.revelatorCandidateSkips[UnsafeLine];
+        return;
+    }
+    for (unsigned i = 0; i < index; ++i) {
+        if (walk.records[i].token &&
+            walk.records[i].candidate.lineAddress == line) {
+            ++stats.revelatorDuplicateCandidates;
+            return;
+        }
+    }
+
+    auto req = std::make_shared<Request>(line, RevelatorLineSize,
+                                         Request::PHYSICAL, revelatorRequestorId);
+    if (!walk.groupUse) {
+        walk.groupUse = std::make_shared<RevelatorGroupUse>(RevelatorGroupUse{
+            this, [](void *walker, unsigned kind) {
+                ++static_cast<Walker *>(walker)->stats.revelatorGroupsReused[kind];
+            }});
+    }
+    record.token = std::make_shared<RevelatorSpeculation>(
+        revelatorEpoch, revelatorEpoch->value(), walk.id, table, index,
+        walk.groupUse);
+    record.token->firstPtwReadAt = walk.firstPtwReadAt;
+    record.token->issuedAt = curTick();
+    req->revelator = record.token;
+    auto *pkt = new Packet(req, MemCmd::ReadReq);
+    pkt->allocate();
+    pkt->pushSenderState(new RevelatorSenderState(walk, index));
+    if (!revelatorPort.sendTimingReq(pkt)) {
+        revelatorPortBlocked = true;
+        delete pkt->popSenderState();
+        delete pkt;
+        record.token.reset();
+        ++stats.revelatorSkips;
+        ++stats.revelatorCandidateSkips[PortRejected];
+        return;
+    }
+    record.pending = true;
+    ++walk.pending;
+    const unsigned kind = table ? 2 : 1;
+    ++revelatorPending[0];
+    ++revelatorPending[kind];
+    for (unsigned k : {0U, kind}) {
+        if (!walk.issuedKinds[k]) {
+            walk.issuedKinds[k] = true;
+            ++stats.revelatorDecisionsWithIssue[k];
+        }
+    }
+    walk.issuedData += !table;
+    if (table)
+        ++stats.revelatorIssuedPt;
+    else
+        ++stats.revelatorIssuedData;
+    if (!walk.ptwStarted)
+        ++stats.revelatorBeforePtw;
+    stats.revelatorMissToIssueCycles += ticksToCycles(curTick() - walk.missedAt);
+    DPRINTF(RevelatorTiming, "metrics_issue id=%llu candidate=%u tick=%llu\n",
+            walk.id, index, curTick());
+    DPRINTF(RevelatorTiming,
+            "issue id=%llu decision=%llu kind=%s seed=%llu addr=%#lx\n",
+            walk.id, walk.decisionId, table ? "pte" : "data",
+            record.candidate.seed, line);
+}
+
+bool
+Walker::revelatorContextValid(const RevelatorWalk &walk)
+{
+    if (walk.tc->readMiscRegNoEffect(MISCREG_MENVCFG) & (1ULL << 62))
+        return false;
+    if (!tlb->translationContextValid(walk.context, walk.tc, walk.req,
+                                      walk.mode))
+        return false;
+
+    return walk.tc->readMiscRegNoEffect(MISCREG_REVELATOR_ACTIVE) &&
+           walk.tc->readMiscRegNoEffect(MISCREG_REVELATOR_GENERATION) ==
+               walk.generation;
+}
+
+bool
+Walker::revelatorTrainingSample(ThreadContext *tc, const RequestPtr &req,
+                                BaseMMU::Mode mode,
+                                RevelatorContext &out) const
+{
+    if (!enableRevelator ||
+        revelatorFilterMode != RevelatorFilterMode::AccuracyOnly ||
+        !tc || !req || mode != BaseMMU::Read || req->isPrefetch() ||
+        req->get_two_stage_state() ||
+        tc->readMiscRegNoEffect(MISCREG_PRV) != PrivilegeMode::PRV_U ||
+        (tc->readMiscRegNoEffect(MISCREG_MENVCFG) & (1ULL << 62)))
+        return false;
+
+    const auto context = tlb->captureTranslationContext(tc, req, mode);
+    if (context.twoStage || context.virt ||
+        context.pmode != PrivilegeMode::PRV_U ||
+        context.satp.mode != AddrXlateMode::SV48)
+        return false;
+
+    RevelatorContext bound;
+    if (!revelatorGetContext(tc, bound) ||
+        bound.satp != static_cast<RegVal>(context.satp))
+        return false;
+    out = bound;
+    return true;
+}
+
+void
+Walker::observeRevelatorAccuracy(WalkerState &state,
+                                 WalkerState::RequestorState *authority)
+{
+    if (!enableRevelator || drainState() != DrainState::Running ||
+        revelatorFilterMode != RevelatorFilterMode::AccuracyOnly ||
+        !state.revelatorTrainingEligible || !authority ||
+        state.mainFault != NoFault || !state.revelatorLeafReady ||
+        !revelatorEpoch ||
+        revelatorEpoch->value() != state.revelatorTrainingEpoch ||
+        state.entry.level != 0 || state.entry.logBytes != PageShift ||
+        authority->req->isUncacheable() ||
+        authority->req->isStrictlyOrdered())
+        return;
+
+    RevelatorContext current;
+    const auto &captured = state.revelatorTrainingContext;
+    if (!revelatorGetContext(authority->tc, current) ||
+        current.mmId != captured.mmId ||
+        current.generation != captured.generation ||
+        current.satp != captured.satp)
+        return;
+
+    const auto decision = revelatorAccuracy.observe(
+        captured, authority->req->getVaddr(), authority->req->getPaddr(),
+        revelatorAccuracyMinMatches, std::min(revelatorDataTiers, 3U),
+        revelatorRamBase, revelatorRamEnd, RevelatorLineSize);
+    ++stats.revelatorAccuracyCompletions;
+    // The control tests the full public data-tier set; the configured tier
+    // prefix only limits the published mask.
+    ++stats.revelatorAccuracyTested1;
+    ++stats.revelatorAccuracyTested2;
+    ++stats.revelatorAccuracyTested3;
+    if (!decision.epochClosed)
+        return;
+
+    ++stats.revelatorAccuracyEpochs;
+    stats.revelatorAccuracyTier1 += decision.matches[0];
+    stats.revelatorAccuracyTier2 += decision.matches[1];
+    stats.revelatorAccuracyTier3 += decision.matches[2];
+    unsigned masked = 0;
+    for (bool selected : decision.mask)
+        masked += selected ? 1 : 0;
+    stats.revelatorAccuracyMaskedTiers += masked;
+    DPRINTF(RevelatorTiming,
+            "accuracy_epoch epoch=%llu matches=%llu,%llu,%llu "
+            "mask=%u%u%u\n", decision.epoch, decision.matches[0],
+            decision.matches[1], decision.matches[2], decision.mask[0],
+            decision.mask[1], decision.mask[2]);
+}
+
+void
+Walker::updateRevelatorJournalStats()
+{
+    stats.revelatorJournalOccupancyTicks +=
+        (curTick() - revelatorJournalUpdatedAt) * revelatorActiveWalks;
+    revelatorJournalUpdatedAt = curTick();
+}
+
+void
+Walker::releaseRevelator(RevelatorWalk &walk)
+{
+    assert(walk.resolved && walk.pending == 0);
+    updateRevelatorJournalStats();
+    ++stats.revelatorJournalReleased;
+    stats.revelatorJournalLifetimeTicks += curTick() - walk.missedAt;
+    DPRINTF(RevelatorTiming, "release id=%llu\n", walk.id);
+    walk = RevelatorWalk{};
+    assert(revelatorActiveWalks);
+    --revelatorActiveWalks;
+}
+
+DrainState
+Walker::drain()
+{
+    if (revelatorIssueEvent.scheduled())
+        deschedule(revelatorIssueEvent);
+    for (auto &walk : revelatorJournal) {
+        if (walk.id && !walk.resolved)
+            resolveRevelator(walk, "drain", false);
+    }
+    if (enableRevelator)
+        revelatorEpoch->advance();
+    if (enableRevelator)
+        DPRINTF(RevelatorTiming, "drain outstanding=%u\n", revelatorActiveWalks);
+    return revelatorActiveWalks ? DrainState::Draining : DrainState::Drained;
+}
+
+void
+Walker::recvRevelator(PacketPtr pkt, RevelatorSenderState &sender)
+{
+    auto &walk = sender.walk;
+    auto &record = walk.records[sender.candidate];
+    assert(walk.id && walk.pending && record.pending);
+    record.pending = false;
+    --walk.pending;
+    const unsigned kind = record.candidate.table ? 2 : 1;
+    --revelatorPending[0];
+    --revelatorPending[kind];
+    DPRINTF(RevelatorTiming,
+            "ack id=%llu kind=%s addr=%#lx pending=%u cmd=%s err=%u\n", walk.id,
+            record.candidate.table ? "pte" : "data",
+            record.candidate.lineAddress, walk.pending, pkt->cmd.toString(),
+            pkt->isError());
+    if (pkt->isError()) {
+        ++stats.revelatorResponseErrors;
+        kindCount(stats.revelatorAckError, kind);
+        // A late error can arrive after resolveRevelator() confirmed a
+        // still-pending candidate and passed its token to demand.  Revoke it
+        // so no consumer can authorize reuse from this failed request.
+        if (record.token)
+            record.token->revoke();
+    } else if (pkt->cmd == MemCmd::UpgradeResp) {
+        record.arrived = true;
+        kindCount(stats.revelatorAckFilled, kind);
+        if (walk.resolved && record.lineMatch)
+            ++stats.revelatorLateMatches;
+    } else if (pkt->cmd == MemCmd::ReadResp) {
+        // The XBar served the read from a peer cache that holds the line
+        // dirty. The bytes are authoritative, but they never entered the
+        // private L2 isolated slot, so this candidate cannot authorize reuse.
+        ++stats.revelatorPeerSupplied;
+        kindCount(stats.revelatorAckPeer, kind);
+        if (record.token)
+            record.token->revoke();
+        DPRINTF(RevelatorTiming, "peer id=%llu kind=%s addr=%#lx\n", walk.id,
+                record.candidate.table ? "pte" : "data",
+                record.candidate.lineAddress);
+    }
+    delete pkt;
+    if (walk.resolved && walk.pending == 0) {
+        releaseRevelator(walk);
+        if (revelatorActiveWalks == 0)
+            signalDrainDone();
+    }
+}
+
+void
+Walker::WalkerState::authorizeRevelatorPte(PacketPtr pkt)
+{
+    pkt->req->revelatorUse.reset();
+    if (!revelator || level != 0 || nextline ||
+        pkt->getSize() != RevelatorLineSize ||
+        revelator->translation->squashed() ||
+        !walker->revelatorContextValid(*revelator))
+        return;
+
+    // Ordinary PTW has calculated the exact PTE address from a validated
+    // nonleaf PTE (or nonleaf TLB entry); these bytes are still parsed by PTW.
+    const Addr line = pkt->getAddr();
+    const Addr exact = line +
+        ((entry.vaddr >> PageShift) & VADDR_CHOOSE_MASK) * sizeof(PTE);
+    revelator->measuredLeafPte = exact;
+    walker->measureRevelatorAddress(*revelator, true, exact);
+    for (unsigned i = 0; i < revelator->count; ++i) {
+        auto &record = revelator->records[i];
+        if (record.candidate.table && record.token &&
+            record.candidate.address == exact &&
+            walker->safeRevelatorLine(line, PrivilegeMode::PRV_S)) {
+            pkt->req->revelatorUse = record.token;
+            if (!record.authorized) {
+                record.authorized = true;
+                record.token->authorizedAt = curTick();
+                kindCount(walker->stats.revelatorAuthorized, 2);
+                DPRINTF(RevelatorTiming, "authorize id=%llu kind=pte addr=%#lx\n",
+                        revelator->id, line);
+            }
+            return;
+        }
+    }
+}
+
+void
+Walker::WalkerState::finishRevelator(Fault fault, bool squashed)
+{
+    if (!revelator)
+        return;
+    if (fault != NoFault)
+        ++walker->stats.revelatorFaults;
+    const bool valid = !squashed && fault == NoFault && entry.level == 0 &&
+        entry.logBytes == PageShift && revelator->leafPte &&
+        !mainReq->isUncacheable() && !mainReq->isStrictlyOrdered() &&
+        walker->revelatorContextValid(*revelator);
+    walker->resolveRevelator(*revelator, valid ? "success" :
+        (squashed ? "squash" : fault != NoFault ? "fault" :
+         entry.level != 0 || entry.logBytes != PageShift ? "upper_leaf" :
+         "context"),
+        valid, valid ? mainReq->getPaddr() : 0);
+}
+
+void
+Walker::WalkerState::finishNativeRequestors()
+{
+    const uint64_t id = revelator ? revelator->id : 0;
+    RequestorState *authority = nullptr;
+    for (auto &r : requestors) {
+        if (r.fromForwardPreReq || r.fromBackPreReq)
+            continue;
+        r.fault = mainFault;
+        if (mainFault == NoFault) {
+            Addr va = VADDR_SEXT(satp.mode, r.req->getVaddr());
+            r.req->setPaddr(
+                walker->tlb->translateWithTLB(va, satp.asid, mode, direct));
+            walker->pma->check(r.req);
+            r.fault = walker->pmp->pmpCheck(r.req, mode, pmode, r.tc);
+            if (revelator && r.req == revelator->req &&
+                !r.translation->squashed() && r.fault == NoFault &&
+                !r.req->isUncacheable() && !r.req->isStrictlyOrdered() &&
+                walker->revelatorContextValid(*revelator)) {
+                walker->measureRevelatorAddress(
+                    *revelator, false, r.req->getPaddr());
+            }
+            if (!r.translation->squashed() && r.fault == NoFault && !authority)
+                authority = &r;
+        } else {
+            r.fault = pageFaultOnRequestor(r, false);
+        }
+    }
+    if (walkStartedAt != MaxTick)
+        finishWalkLatency(authority ? Ok :
+            allRequestorSquashed() ? Squashed : Failed);
+    if (revelatorTrainingEligible && !revelatorTrainingCounted) {
+        revelatorTrainingCounted = true;
+        walker->observeRevelatorAccuracy(*this, authority);
+    }
+    std::shared_ptr<RevelatorSpeculation> token;
+    Addr confirmedLine = 0;
+    if (revelator && (mainFault != NoFault || !authority))
+        ++walker->stats.revelatorFaults;
+    if (revelator) {
+        const bool usable = authority && entry.level == 0 &&
+            entry.logBytes == PageShift && revelator->leafPte &&
+            !authority->req->isUncacheable() &&
+            !authority->req->isStrictlyOrdered() &&
+            walker->revelatorContextValid(*revelator);
+        if (usable) {
+            confirmedLine = authority->req->getPaddr() &
+                ~(static_cast<Addr>(RevelatorLineSize) - 1);
+            // Keep the token across journal release, not the journal address.
+            for (unsigned i = 0; i < revelator->count; ++i) {
+                const auto &record = revelator->records[i];
+                if (!record.candidate.table && record.token &&
+                    record.candidate.lineAddress == confirmedLine)
+                    token = record.token;
+            }
+        }
+        walker->resolveRevelator(*revelator, usable ? "success" :
+            mainFault != NoFault || (!authority && !allRequestorSquashed()) ?
+                "fault" : allRequestorSquashed() ? "squash" :
+            entry.level != 0 || entry.logBytes != PageShift ? "upper_leaf" :
+                "context", usable, usable ? authority->req->getPaddr() : 0);
+    }
+    for (auto &r : requestors) {
+        if (r.fromForwardPreReq || r.fromBackPreReq)
+            continue;
+        if (token && token->state() == RevelatorSpeculation::State::Confirmed &&
+            r.fault == NoFault && !r.translation->squashed() &&
+            !r.req->isUncacheable() && !r.req->isStrictlyOrdered() &&
+            (r.req->getPaddr() &
+                ~(static_cast<Addr>(RevelatorLineSize) - 1)) == confirmedLine) {
+            if (token->authorizedAt == MaxTick) {
+                token->authorizedAt = token->translationFinishedAt = curTick();
+                kindCount(walker->stats.revelatorAuthorized, 1);
+            }
+            r.req->revelatorUse = token;
+        }
+        if (id) {
+            DPRINTF(RevelatorTiming,
+                    "requestor_done id=%llu va=%#lx paddr=%#lx final=%s "
+                    "reuse=%u main=%u\n", id, r.req->getVaddr(),
+                    r.req->hasPaddr() ? r.req->getPaddr() : 0,
+                    r.translation->squashed() ? "squash" :
+                    r.fault != NoFault ?
+                        (mainFault == NoFault ? "pmp" : "walk_fault") : "ok",
+                    bool(r.req->revelatorUse), r.req == mainReq);
+        }
+        walker->finishTimingTranslation(r.fault, r.req, r.tc, mode,
+                                        r.translation);
+    }
+}
+
+void
+Walker::measureRevelatorAddress(RevelatorWalk &walk, bool table, Addr actual)
+{
+    const unsigned kind = table ? 2 : 1;
+    const Addr line = actual & ~(static_cast<Addr>(RevelatorLineSize) - 1);
+    for (auto &record : walk.records) {
+        if (!record.token || record.candidate.table != table ||
+            record.addressMeasured)
+            continue;
+        record.addressMeasured = true;
+        kindCount(stats.revelatorCandidatesEvaluable, kind);
+        if (record.candidate.address == actual) {
+            kindCount(stats.revelatorCandidatesExactMatch, kind);
+            for (unsigned k : {0U, kind}) {
+                if (!walk.exactKinds[k]) {
+                    walk.exactKinds[k] = true;
+                    ++stats.revelatorGroupsExactMatch[k];
+                }
+            }
+        }
+        if (record.candidate.lineAddress == line) {
+            kindCount(stats.revelatorCandidatesLineMatch, kind);
+            for (unsigned k : {0U, kind}) {
+                if (!walk.lineKinds[k]) {
+                    walk.lineKinds[k] = true;
+                    ++stats.revelatorGroupsLineMatch[k];
+                }
+            }
+        }
+    }
+}
+
+void
+Walker::resolveRevelator(RevelatorWalk &walk, const char *reason,
+                         bool usable, Addr data)
+{
+    const bool owned = walk.owner != nullptr;
+    if (walk.owner)
+        walk.owner->revelator = nullptr;
+    walk.owner = nullptr;
+    walk.translation = nullptr;
+    walk.resolved = true;
+    stats.revelatorAbortedBeforeIssue += walk.count - walk.nextCandidate;
+    if (!walk.ptwStarted) {
+        for (unsigned kind = 0; kind < walk.issuedKinds.size(); ++kind) {
+            if (walk.issuedKinds[kind])
+                ++stats.revelatorIssuedGroupsNoPtw[kind];
+        }
+    }
+    if (walk.mode == BaseMMU::Read)
+        ++stats.revelatorReadIssuedDegree[walk.issuedData];
+    if (walk.measuredLeafPte)
+        measureRevelatorAddress(walk, true, walk.measuredLeafPte);
+    DPRINTF(RevelatorTiming,
+            "resolve id=%llu reason=%s queued=%u owner=%u ptw=%u "
+            "pending=%u va=%#lx\n", walk.id, reason, walk.queued, owned,
+            walk.ptwStarted, walk.pending, walk.req->getVaddr());
+    for (unsigned i = 0; i < walk.count; ++i) {
+        auto &record = walk.records[i];
+        if (!record.token)
+            continue;
+        const bool table = record.candidate.table;
+        if (usable) {
+            const Addr actual = table ? walk.leafPte : data;
+            const Addr line = table ? walk.leafLine :
+                (data & ~(static_cast<Addr>(RevelatorLineSize) - 1));
+            if (record.candidate.address == actual)
+                ++stats.revelatorFullMatches;
+            record.lineMatch = record.candidate.lineAddress == line;
+            if (record.lineMatch)
+                ++stats.revelatorLineMatches;
+        }
+        if (record.arrived && record.lineMatch)
+            ++stats.revelatorEarlyMatches;
+        if (record.lineMatch && (record.arrived || record.pending)) {
+            record.token->resolve(true);
+        } else {
+            if (record.arrived)
+                ++stats.revelatorInvalidations;
+            else if (record.pending)
+                ++stats.revelatorCancellations;
+            record.token->revoke();
+        }
+    }
+    if (walk.pending == 0)
+        releaseRevelator(walk);
 }
 
 bool
@@ -253,6 +1488,11 @@ Walker::enqueuePtwMiss(ThreadContext *tc, BaseMMU::Translation *translation,
 {
     if (!enablePtwLevelLimit)
         return false;
+    if (auto *walk = findRevelator(req)) {
+        walk->queued = true;
+        DPRINTF(RevelatorTiming, "queue id=%llu va=%#lx\n",
+                walk->id, req->getVaddr());
+    }
 
     MissQueueEntry entry;
     entry.tc = tc;
@@ -330,7 +1570,17 @@ void
 Walker::preDumpStats()
 {
     ClockedObject::preDumpStats();
+    // The benchmark's reset starts a new epoch and its first dump closes
+    // admission. In-flight objects retain their epoch through scoped drain.
+    if (latencyCohortEnd == MaxTick)
+        latencyCohortEnd = curTick();
+    stats.latencyCohortStartTick = statsEpochStart;
+    stats.latencyCohortEndTick = latencyCohortEnd;
     updatePtwMemCycleStats();
+    updateRevelatorJournalStats();
+    stats.revelatorJournalOpenEnd = revelatorActiveWalks;
+    for (unsigned kind = 0; kind < revelatorPending.size(); ++kind)
+        stats.revelatorPendingEnd[kind] = revelatorPending[kind];
 }
 
 void
@@ -338,6 +1588,13 @@ Walker::resetStats()
 {
     ClockedObject::resetStats();
     lastPtwMemCycleTick = curTick();
+    statsEpochStart = revelatorJournalUpdatedAt = curTick();
+    ++latencyEpoch;
+    latencyCohortEnd = MaxTick;
+    stats.revelatorJournalOpenStart = revelatorActiveWalks;
+    stats.revelatorJournalPeak = revelatorActiveWalks;
+    for (unsigned kind = 0; kind < revelatorPending.size(); ++kind)
+        stats.revelatorPendingStart[kind] = revelatorPending[kind];
 }
 
 std::pair<bool, Fault>
@@ -398,6 +1655,8 @@ Walker::start(Addr ppn, ThreadContext *_tc, BaseMMU::Translation *_translation,
             }
             return fault;
         } else {
+            if (!from_forward_pre_req && !from_back_pre_req)
+                abandonRevelatorMiss(_req);
             DPRINTF(PageTableWalker,
                     "Walks in progress: %d. Coalesce req pc: %#lx, addr: %#lx "
                     "into currStates\n",
@@ -424,6 +1683,7 @@ Walker::doL2TLBHitSchedule(const RequestPtr &req, ThreadContext *tc, BaseMMU::Tr
                            uint8_t translateMode, const TLB::TranslationContext &context,
                            int delaytick)
 {
+    abandonRevelatorMiss(req);
     DPRINTF(PageTableWalker2, "schedule %d\n", curCycle());
     Tick hitdelay = curTick() + cyclesToTicks(Cycles(delaytick));
     if (!doL2TLBHitEvent.scheduled()) {
@@ -457,10 +1717,24 @@ Walker::WalkerPort::recvTimingResp(PacketPtr pkt)
 }
 
 bool
+Walker::RevelatorPort::recvTimingResp(PacketPtr pkt)
+{
+    auto *sender = static_cast<RevelatorSenderState *>(pkt->popSenderState());
+    walker.recvRevelator(pkt, *sender);
+    delete sender;
+    return true;
+}
+
+void
+Walker::RevelatorPort::recvReqRetry()
+{
+    walker.revelatorPortBlocked = false;
+}
+
+bool
 Walker::recvTimingResp(PacketPtr pkt)
 {
-    WalkerSenderState * senderState =
-        dynamic_cast<WalkerSenderState *>(pkt->popSenderState());
+    auto *senderState = static_cast<WalkerSenderState *>(pkt->popSenderState());
     DPRINTF(PageTableWalker,
             "Received timing response for sender state: %#lx\n", senderState);
     if (pkt->isRead()) {
@@ -469,12 +1743,34 @@ Walker::recvTimingResp(PacketPtr pkt)
         outstandingPtwMemReqs--;
     }
     WalkerState * senderWalk = senderState->senderWalk;
-    bool walkComplete = senderWalk->recvPacket(pkt);
+    unsigned packetClass = senderState->packetClass;
+    if (packetClass == 0 && pkt->req->revelatorUse &&
+        pkt->req->revelatorUse->acceptedAt != MaxTick) {
+        packetClass = 1;
+    }
+    unsigned outcome = senderWalk->walkStartedAt != MaxTick &&
+        senderWalk->allRequestorSquashed() ? Squashed :
+        pkt->isError() ? Failed : Ok;
+    const bool walkComplete = senderWalk->recvPacket(pkt);
+    if (senderState->latencyEpoch == latencyEpoch) {
+        if (outcome != Squashed && senderWalk->resultStale)
+            outcome = Stale;
+        stats.ptwReadLatencyTicks.sample(
+            packetClass * 4 + outcome, curTick() - senderState->sentAt);
+    } else if (senderState->sentAt < statsEpochStart) {
+        ++stats.ptwReadPreEpochCompletions;
+    }
     delete senderState;
     if (walkComplete) {
         std::list<WalkerState::RequestorState> staleRequestors;
-        const bool stale = senderWalk->resultStale;
+        const bool stale = senderWalk->resultStale && !senderWalk->finishing;
         const auto retryMode = senderWalk->mode;
+        if (stale) {
+            ++stats.revelatorStaleWalks;
+            senderWalk->finishWalkLatency(Stale);
+        } else if (senderWalk->requestors.empty()) {
+            senderWalk->finishWalkLatency(Squashed);
+        }
         if (stale)
             staleRequestors.splice(staleRequestors.end(), senderWalk->requestors);
         std::list<WalkerState *>::iterator iter;
@@ -489,6 +1785,8 @@ Walker::recvTimingResp(PacketPtr pkt)
             }
         }
         releasePtwLevel(senderWalk);
+        if (senderWalk->revelator)
+            senderWalk->finishRevelator(senderWalk->mainFault, true);
         delete senderWalk;
         for (auto &r : staleRequestors) {
             tlb->retryTimingPtwMiss(r.tc, r.translation, r.req, retryMode, true);
@@ -508,29 +1806,52 @@ Walker::WalkerPort::recvReqRetry()
 void
 Walker::recvReqRetry()
 {
+    demandPortBlocked = false;
     std::list<WalkerState *>::iterator iter;
     for (iter = currStates.begin(); iter != currStates.end(); iter++) {
         WalkerState * walkerState = *(iter);
         if (walkerState->isRetrying()) {
             walkerState->retry();
         }
+        if (demandPortBlocked)
+            break;
     }
 }
 
 bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
 {
+    // All ordinary walks share one request port. A new walk cannot send
+    // through it while an earlier walk is waiting for that port's retry.
+    if (demandPortBlocked)
+        return false;
     WalkerSenderState* walker_state = new WalkerSenderState(sendingState);
+    walker_state->sentAt = curTick();
+    walker_state->latencyEpoch = activeLatencyEpoch();
+    walker_state->packetClass = !pkt->isRead() ? 3 :
+        (sendingState->nextline || sendingState->fromPre ||
+         sendingState->fromBackPre) ? 2 : 0;
+    pkt->req->ptwPrefetch = walker_state->packetClass == 2;
     DPRINTF(PageTableWalker, "Sending packet %#x with sender state: %lx\n",
             pkt->getAddr(), walker_state);
     pkt->pushSenderState(walker_state);
     if (port.sendTimingReq(pkt)) {
+        if (walker_state->latencyEpoch)
+            ++stats.ptwPacketServiceStarts;
         if (pkt->isRead()) {
+            if (!sendingState->nextline && sendingState->firstReadAt == MaxTick)
+                sendingState->firstReadAt = curTick();
+            startRevelatorPtw(*sendingState);
+            if (sendingState->revelator && sendingState->level == 0 &&
+                !sendingState->nextline) {
+                sendingState->revelator->leafRequested = true;
+            }
             updatePtwMemCycleStats();
             outstandingPtwMemReqs++;
             stats.ptwMemCount++;
         }
         return true;
     } else {
+        demandPortBlocked = true;
         // undo the adding of the sender state and delete it, as we
         // will do it again the next time we attempt to send it
         pkt->popSenderState();
@@ -545,8 +1866,9 @@ Walker::getPort(const std::string &if_name, PortID idx)
 {
     if (if_name == "port")
         return port;
-    else
-        return ClockedObject::getPort(if_name, idx);
+    if (if_name == "revelator_port")
+        return revelatorPort;
+    return ClockedObject::getPort(if_name, idx);
 }
 
 void
@@ -613,6 +1935,15 @@ Walker::WalkerState::initState(ThreadContext *_tc, const RequestPtr &_req, BaseM
         fromPre = _from_forward_pre_req;
         fromBackPre = _from_back_pre_req;
         translateMode = defaultmode;
+        if (timing && walker->enableRevelator)
+            walkContext =
+                walker->tlb->captureTranslationContext(_tc, _req, _mode);
+        if (timing && walker->revelatorTrainingSample(
+                _tc, _req, _mode, revelatorTrainingContext)) {
+            revelatorTrainingEligible = true;
+            revelatorTrainingEpoch = walker->revelatorEpoch ?
+                walker->revelatorEpoch->value() : 0;
+        }
         hgatp = _tc->readMiscReg(MISCREG_HGATP);
         isHInst = false;
         isVsatp0Mode = false;
@@ -629,7 +1960,8 @@ Walker::WalkerState::tryCoalesce(ThreadContext *_tc, BaseMMU::Translation *trans
                                  bool from_back_pre_req)
 {
     if (finishing || resultStale ||
-        (translateMode == twoStageMode && !requestors.empty() &&
+        ((translateMode == twoStageMode || walker->enableRevelator) &&
+         !requestors.empty() &&
          !walker->tlb->translationContextValid(walkContext,
                  requestors.front().tc, mainReq, mode))) {
         return std::make_pair(false, NoFault);
@@ -717,6 +2049,15 @@ Walker::WalkerState::tryCoalesce(ThreadContext *_tc, BaseMMU::Translation *trans
                     req->getPC(), mainReq->getVaddr(), mainReq->getPC());
             // add to list of requestors
             requestors.emplace_back(_tc, req, translation);
+            req->translationWalkAttached = true;
+            if (req->revelatorEligible) {
+                attachRevelatorGroup(req);
+                ++walker->stats.revelatorJoinedWalk;
+            }
+            if (revelator) {
+                DPRINTF(RevelatorTiming, "coalesce id=%llu va=%#lx\n",
+                        revelator->id, req->getVaddr());
+            }
             requestors.back().fromForwardPreReq = from_forward_pre_req;
             requestors.back().fromBackPreReq = from_back_pre_req;
             auto &r = requestors.back();
@@ -796,9 +2137,9 @@ Walker::dol2TLBHit()
         if (dol2TLBHitrequestors.translation) {
             if (l2tlbFault != NoFault)
                 warn("pmp fault in l2tlb\n");
-            dol2TLBHitrequestors.translation->finish(
+            finishTimingTranslation(
                 l2tlbFault, dol2TLBHitrequestors.req, dol2TLBHitrequestors.tc,
-                dol2TLBHitrequestors.mode);
+                dol2TLBHitrequestors.mode, dol2TLBHitrequestors.translation);
         }
 
         DPRINTF(
@@ -831,6 +2172,50 @@ Walker::WalkerState::allRequestorSquashed() const
     return all_squashed;
 }
 
+void
+Walker::WalkerState::attachRevelatorGroup(const RequestPtr &req)
+{
+    if (!req->revelatorEligible)
+        return;
+    // The first eligible attachment owns the group, including a demand that
+    // joins a walk originally created as a prefetch. A rewalk for an already
+    // assigned request carries that assignment rather than inventing a miss.
+    if (!hasEligibleGroup && !req->revelatorGroupAssigned)
+        walker->countEligibleGroup(req, mode);
+    hasEligibleGroup = true;
+    req->revelatorGroupAssigned = true;
+}
+
+void
+Walker::WalkerState::finishWalkLatency(unsigned outcome)
+{
+    if (walkStartedAt == MaxTick)
+        return;
+    auto &stats = walker->stats;
+    const Tick now = curTick();
+    const Tick miss = mainReq->translationLeafMissAt;
+    const auto outcomeIndex = accessClass(mode) * 4 + outcome;
+    if (measureMissAdmission &&
+        mainReq->translationMissLatencyEpoch == walker->latencyEpoch) {
+        // Queue time belongs to the original miss, even if a refill lets
+        // the retry start its walk from a different level.
+        const auto missIndex = outcomeIndex + 8 * mainReq->translationMissNonleaf;
+        stats.ptwMissToAdmissionTicks.sample(missIndex, walkStartedAt - miss);
+    }
+    if (walkLatencyEpoch == walker->latencyEpoch) {
+        const auto index = outcomeIndex + 8 * walkFromNonleaf;
+        stats.ptwWalkLatencyTicks.sample(index, now - walkStartedAt);
+        if (firstReadAt != MaxTick) {
+            stats.ptwAdmissionToFirstReadTicks.sample(
+                index, firstReadAt - walkStartedAt);
+            stats.ptwFirstReadToFinishTicks.sample(index, now - firstReadAt);
+        }
+    } else if (walkStartedAt < walker->statsEpochStart) {
+        ++stats.ptwWalkPreEpochCompletions;
+    }
+    walkStartedAt = MaxTick;
+}
+
 Fault
 Walker::WalkerState::startWalk(Addr ppn, int f_level, bool from_l2tlb,
                                bool open_nextline, bool auto_open_nextline,
@@ -840,12 +2225,26 @@ Walker::WalkerState::startWalk(Addr ppn, int f_level, bool from_l2tlb,
     assert(!started);
     started = true;
     assert(!(from_forward_req && from_back_req));
+    if (mainReq->translationStartedAt != MaxTick &&
+        !from_forward_req && !from_back_req) {
+        attachRevelatorGroup(mainReq);
+        measureMissAdmission = !mainReq->translationWalkAttached &&
+            mainReq->translationLeafMissAt != MaxTick;
+        mainReq->translationWalkAttached = true;
+        walkStartedAt = curTick();
+        walkFromNonleaf = from_l2tlb;
+        walkLatencyEpoch = walker->activeLatencyEpoch();
+        if (walkLatencyEpoch)
+            ++walker->stats.ptwWalkStarts;
+    }
 
     if (translateMode == twoStageMode) {
         fault = setupWalk(ppn, mainReq->getVaddr(), f_level, from_l2tlb, open_nextline, auto_open_nextline,
                           from_forward_req, from_back_req);
-        if (fault != NoFault)
+        if (fault != NoFault) {
+            finishWalkLatency(Failed);
             return fault;
+        }
 
     } else {
         DPRINTF(PageTableWalker, "startWalk: ppn %#x, f_level %d\n", ppn, f_level);
@@ -864,6 +2263,12 @@ Walker::WalkerState::startWalk(Addr ppn, int f_level, bool from_l2tlb,
         nextState = state;
         state = Waiting;
         mainFault = NoFault;
+        if (!from_forward_req && !from_back_req &&
+            translateMode == defaultmode) {
+            revelator = walker->findRevelator(mainReq);
+            if (revelator)
+                revelator->owner = this;
+        }
         const int resource_level = currentPtwResourceLevel();
         if (!walker->reservePtwLevel(this, resource_level)) {
             waitingForPtwLevel = true;
@@ -875,12 +2280,11 @@ Walker::WalkerState::startWalk(Addr ppn, int f_level, bool from_l2tlb,
         }
         sendPackets();
     } else {
-        if (translateMode == twoStageMode)
-            assert(0);
+        panic_if(translateMode == twoStageMode,
+                 "Atomic walks do not support two-stage translation");
         do {
             walker->port.sendAtomic(read);
             PacketPtr write = NULL;
-            assert(translateMode == twoStageMode);
             fault = stepWalk(write);
             assert(fault == NoFault || read == NULL);
             state = nextState;
@@ -1554,6 +2958,11 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                         fault = pageFault(true,false);
                     }
                 } else {
+                    if (revelator) {
+                        DPRINTF(RevelatorTiming,
+                                "permission_fault id=%llu va=%#lx leaf=%d\n",
+                                revelator->id, entry.vaddr, level);
+                    }
                     DPRINTF(PageTableWalker3, "checkpremission fault\n");
                 }
 
@@ -1693,6 +3102,16 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
     Request::Flags flags = oldRead->req->getFlags();
 
     if ((doEndWalk)&&(!nextline)) {
+        const bool leafReady = doTLBInsert && level == 0 &&
+            (oldRead->getLE_l2tlb<uint64_t>(vaddr_choose) >> 54) == 0;
+        if (leafReady)
+            revelatorLeafReady = true;
+        if (revelator && leafReady) {
+            revelator->leafLine = oldRead->getAddr();
+            revelator->leafPte = revelator->leafLine +
+                                 vaddr_choose * sizeof(PTE);
+        }
+
         // If we need to write, adjust the read packet to write the modified
         // value back to memory.
         if (!functional && doWrite) {
@@ -2304,8 +3723,6 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
     inflight--;
 
     Addr l2vpn_0 = 0;
-    int squashed_num = 0;
-    int request_num = 0;
 
     if (requestors.size() == 0) {
         // if were were squashed, return true once inflight is zero and
@@ -2313,9 +3730,10 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
         DPRINTF(PageTableWalker,
                 "%#lx (pc=%#lx) has been previously squashed, inflight=%u\n",
                 mainReq->getVaddr(), mainReq->getPC(), inflight);
+        delete pkt;
         return (inflight == 0);
     }
-    if (translateMode == twoStageMode &&
+    if ((translateMode == twoStageMode || walker->enableRevelator) &&
         (resultStale || !walker->tlb->translationContextValid(
              walkContext, requestors.front().tc, mainReq, mode))) {
         resultStale = true;
@@ -2396,7 +3814,8 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                 walker->pma->check(r.req);
                 Fault requestFault = walker->pmp->pmpCheck(r.req, mode, pmode, r.tc);
                 if (requestFault != NoFault) {
-                    r.translation->finish(requestFault, r.req, r.tc, mode);
+                    walker->finishTimingTranslation(requestFault, r.req, r.tc,
+                                                    mode, r.translation);
                     continue;
                 }
                 if (!refilled && !functional) {
@@ -2404,14 +3823,17 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                                         isVsatp0Mode ? gstage : allstage);
                     refilled = true;
                 }
-                r.translation->finish(mainFault, r.req, r.tc, mode);
+                walker->finishTimingTranslation(mainFault, r.req, r.tc, mode,
+                                                 r.translation);
             }
             else{
                 r.fault = pageFaultOnRequestor(r, GstageFault);
-                r.translation->finish(r.fault, r.req, r.tc, mode);
+                walker->finishTimingTranslation(r.fault, r.req, r.tc, mode,
+                                                 r.translation);
                 DPRINTF(PageTableWalkerTwoStage, "translate fault vaddr %lx\n", mainReq->getVaddr());
             }
         }
+        finishWalkLatency(mainFault == NoFault ? Ok : Failed);
         return true;
     }
     if ((inflight == 0 && read == NULL && writes.size() == 0) &&
@@ -2428,67 +3850,8 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                 "!nextline finished ptw for %#x finished Dec is %d\n",
                 (mainReq->getVaddr() >> 12) << 12,
                 (mainReq->getVaddr() >> 12) << 12);
-        for (auto &r : requestors) {
-            if ((!r.fromForwardPreReq) && (!r.fromBackPreReq)) {
-                if (mainFault == NoFault) {
-                    /*
-                     * Finish the translation. Now that we know the right entry
-                     * is in the TLB, this should work with no memory accesses.
-                     * There could be new faults unrelated to the table walk
-                     * like permissions violations, so we'll need the return
-                     * value as well.
-                     */
-                    Addr vaddr = r.req->getVaddr();
-                    vaddr = VADDR_SEXT(satp.mode, vaddr);
-
-                    if (r.translation->squashed()) {
-                        squashed_num++;
-                    }
-                    request_num++;
-                    Addr paddr = walker->tlb->translateWithTLB(vaddr, satp.asid, mode, direct);
-                    r.req->setPaddr(paddr);
-                    walker->pma->check(r.req);
-
-                    // do pmp check if any checking condition is met.
-                    // mainFault will be NoFault if pmp checks are
-                    // passed, otherwise an address fault will be returned.
-                    mainFault =
-                        walker->pmp->pmpCheck(r.req, mode, pmode, r.tc);
-                    if (mainFault != NoFault) {
-                        // Prefetched assert is ignored
-                        if (entry.fromForwardPreReq || entry.fromBackPreReq) {
-                            // TLB are not finished to prevent memory leaks
-                            warn("tlb-req paddr overflow "
-                                "vaddr: %lx paddr: %lx\n", vaddr, paddr);
-                            return true;
-                        } else {
-                            warn("paddr overflow "
-                                "vaddr: %lx paddr: %lx\n", vaddr, paddr);
-                            r.translation->finish(mainFault, r.req, r.tc, mode);
-                            return false;
-                        }
-                    }
-                    // Let the CPU continue.
-                    DPRINTF(PageTableWalker,
-                            "Finished walk for %#lx (pc=%#lx) Paddr %#x\n",
-                            r.req->getVaddr(), r.req->getPC(), paddr);
-                    r.translation->finish(mainFault, r.req, r.tc, mode);
-                } else {
-                    // There was a fault during the walk. Let the CPU know.
-                    DPRINTF(PageTableWalker,
-                            "Finished fault walk for %#lx (pc=%#lx)\n",
-                            r.req->getVaddr(), r.req->getPC());
-                    // recreate the fault to ensure that the faulting address matches
-                    r.fault = pageFaultOnRequestor(r, false);
-                    r.translation->finish(r.fault, r.req, r.tc, mode);
-                }
-
-            } else {
-                DPRINTF(PageTableWalker,
-                        "the req from pre Finished walk for %#lx (pc=%#lx)\n",
-                        r.req->getVaddr(), r.req->getPC());
-            }
-        }
+        finishing = true;
+        finishNativeRequestors();
         DPRINTF(PageTableWalker, "finish all walk return true\n");
         return true;
     }
@@ -2502,54 +3865,9 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
             state = Ready;
             nextState = Waiting;
             return true;
-        } else {
-            for (auto &r : requestors) {
-                if (r.fromForwardPreReq != r.req->get_forward_pre_tlb()) {
-                    panic( "wrong pref vaddr %lx prevaddr %lx\n", r.req->getVaddr(),r.req->getForwardPreVaddr());
-                }
-                if (mainFault == NoFault) {
-                    /*
-                     * Finish the translation. Now that we know the right entry
-                     * is in the TLB, this should work with no memory accesses.
-                     * There could be new faults unrelated to the table walk
-                     * like permissions violations, so we'll need the return
-                     * value as well.
-                     */
-                    Addr vaddr = r.req->getVaddr();
-                    vaddr = VADDR_SEXT(satp.mode, vaddr);
-                    if (r.translation->squashed()) {
-                        squashed_num++;
-                    }
-                    request_num++;
-                    Addr paddr = walker->tlb->translateWithTLB(vaddr, satp.asid, mode, direct);
-                    r.req->setPaddr(paddr);
-                    walker->pma->check(r.req);
-
-                    // do pmp check if any checking condition is met.
-                    // mainFault will be NoFault if pmp checks are
-                    // passed, otherwise an address fault will be returned.
-                    mainFault =
-                        walker->pmp->pmpCheck(r.req, mode, pmode, r.tc);
-                    assert(mainFault == NoFault);
-
-                    // Let the CPU continue.
-                    DPRINTF(PageTableWalker,
-
-                            "Finished walk for %#lx (pc=%#lx), requestors size: %lu, ws: %p\n",
-                            r.req->getVaddr(), r.req->getPC(), requestors.size(), this);
-
-                    r.translation->finish(mainFault, r.req, r.tc, mode);
-                } else {
-                    // There was a fault during the walk. Let the CPU know.
-                    DPRINTF(PageTableWalker,
-                            "Finished fault walk for %#lx (pc=%#lx), requestors size: %lu\n",
-                            r.req->getVaddr(), r.req->getPC(), requestors.size());
-
-                    // recreate the fault to ensure that the faulting address matches
-                    r.fault = pageFaultOnRequestor(r, false);
-                    r.translation->finish(r.fault, r.req, r.tc, mode);
-                }
-            }
+        } else if (!finishing) {
+            finishing = true;
+            finishNativeRequestors();
         }
     }
     return false;
@@ -2568,6 +3886,8 @@ Walker::WalkerState::sendPackets()
     //Reads always have priority
     if (read) {
         PacketPtr pkt = read;
+        if (revelator)
+            authorizeRevelatorPte(pkt);
         read = NULL;
         inflight++;
         if (!walker->sendTiming(this, pkt)) {

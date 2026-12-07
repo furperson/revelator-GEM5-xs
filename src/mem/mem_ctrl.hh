@@ -57,6 +57,7 @@
 #include "enums/MemSched.hh"
 #include "mem/qos/mem_ctrl.hh"
 #include "mem/qport.hh"
+#include "mem/revelator_traffic.hh"
 #include "params/MemCtrl.hh"
 #include "sim/eventq.hh"
 
@@ -488,6 +489,9 @@ class MemCtrl : public qos::MemCtrl
      */
     std::deque<MemPacket*> respQueue;
 
+    /** Accepted request bytes at the common RAM boundary. */
+    uint64_t revelatorAcceptedBytesCount = 0;
+
     /**
      * Holds count of commands issued in burst window starting at
      * defined Tick. This is used to ensure that the command bandwidth
@@ -616,6 +620,7 @@ class MemCtrl : public qos::MemCtrl
         // per-requestor raed and write average memory access latency
         statistics::Formula requestorReadAvgLat;
         statistics::Formula requestorWriteAvgLat;
+        RevelatorTrafficStats traffic;
     };
 
     CtrlStats stats;
@@ -675,6 +680,29 @@ class MemCtrl : public qos::MemCtrl
   public:
 
     MemCtrl(const MemCtrlParams &p);
+
+    /** Bytes of requests accepted by this controller since reset. */
+    uint64_t revelatorAcceptedBytes() const
+    {
+        return revelatorAcceptedBytesCount;
+    }
+
+    /** Current read, response, and write queue occupancy in packets. */
+    uint64_t revelatorQueueEntries() const
+    {
+        return totalReadQueueSize + respQueue.size() + totalWriteQueueSize;
+    }
+
+    std::array<uint64_t, 3> revelatorQueueBreakdown() const
+    {
+        return {totalReadQueueSize, totalWriteQueueSize, respQueue.size()};
+    }
+
+    /** Configured queue capacity used to normalize occupancy. */
+    uint64_t revelatorQueueCapacity() const
+    {
+        return readBufferSize + writeBufferSize;
+    }
 
     /**
      * Ensure that all interfaced have drained commands
